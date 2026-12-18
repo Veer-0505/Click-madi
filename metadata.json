@@ -1,0 +1,6 @@
+{
+  "name": "Nandi Snap Kiosk",
+  "description": "Private wall-mounted tablet photo booth kiosk with live camera capture, 4x6 photo strips, vintage newspaper prints, and instant QR photo sharing.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

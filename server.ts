@@ -1,0 +1,2769 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import QRCode from 'qrcode';
+import { createServer as createViteServer } from 'vite';
+import {
+  DEFAULT_KIOSK_SETTINGS,
+  getSessionPriceAndSheets,
+  type KioskSession,
+  type KioskSettings,
+  type LiveKioskTelemetry,
+  type PaymentRecord,
+  type PhotoStyle,
+  type PrintFormat,
+  type RemoteCommand,
+  type RemoteCommandType,
+  type SessionStatus,
+  type StripQuantity,
+} from './src/lib/kioskTypes.ts';
+import {
+  diagnoseRazorpayConnection,
+  getPaymentGateway,
+  getRazorpayPublicKeyId,
+  isRazorpayConfigured,
+  normalizeUpiVpa,
+  verifyRazorpayCheckoutSignature,
+  verifyRazorpayPaymentLinkSignature,
+  verifyRazorpaySignature,
+} from './src/server/paymentGateway.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT || 3000);
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const IMAGES_DIR = path.join(DATA_DIR, 'images');
+const STORE_PATH = path.join(DATA_DIR, 'store.json');
+const BOOTH_COOKIE_NAME = 'cm_booth_session';
+const ADMIN_COOKIE_NAME = 'cm_admin_session';
+const BOOT_AUTH_SECRET = crypto.randomBytes(32).toString('hex');
+let boothLockEpoch = 1;
+let pendingRemoteUnlockUntil = 0;
+let remoteWatchCamera = false;
+
+interface ActivityLogItem {
+  id: string;
+  type: string;
+  message: string;
+  sessionId?: string;
+  createdAt: string;
+}
+
+interface PersistedStore {
+  settings: KioskSettings;
+  adminPasscodeHash?: string;
+  adminSecret?: string;
+  sessions: KioskSession[];
+  payments: PaymentRecord[];
+  activity: ActivityLogItem[];
+}
+
+function ensureStorageDirs(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(IMAGES_DIR)) {
+    fs.mkdirSync(IMAGES_DIR, { recursive: true });
+  }
+}
+
+function loadStore(): PersistedStore {
+  ensureStorageDirs();
+  if (!fs.existsSync(STORE_PATH)) {
+    const initial: PersistedStore = {
+      settings: { ...DEFAULT_KIOSK_SETTINGS },
+      adminSecret: crypto.randomBytes(32).toString('hex'),
+      sessions: [],
+      payments: [],
+      activity: [],
+    };
+    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf-8');
+    return initial;
+  }
+  try {
+    const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<PersistedStore>;
+    const mergedSettings: KioskSettings = {
+      ...DEFAULT_KIOSK_SETTINGS,
+      ...(parsed.settings || {}),
+      prices: {
+        ...DEFAULT_KIOSK_SETTINGS.prices,
+        ...(parsed.settings?.prices || {}),
+      },
+    };
+    if (mergedSettings.paymentGateway === 'upi_direct' && !mergedSettings.upiVpa.trim()) {
+      mergedSettings.paymentGateway = isRazorpayConfigured() ? 'razorpay' : 'mock';
+    }
+    const adminSecret =
+      typeof parsed.adminSecret === 'string' && parsed.adminSecret.length >= 32
+        ? parsed.adminSecret
+        : crypto.randomBytes(32).toString('hex');
+    const loaded: PersistedStore = {
+      settings: mergedSettings,
+      adminPasscodeHash: parsed.adminPasscodeHash,
+      adminSecret,
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+      payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+      activity: Array.isArray(parsed.activity) ? parsed.activity : [],
+    };
+    if (!parsed.adminSecret) {
+      fs.writeFileSync(STORE_PATH, JSON.stringify(loaded, null, 2), 'utf-8');
+    }
+    return loaded;
+  } catch {
+    return {
+      settings: { ...DEFAULT_KIOSK_SETTINGS },
+      adminSecret: crypto.randomBytes(32).toString('hex'),
+      sessions: [],
+      payments: [],
+      activity: [],
+    };
+  }
+}
+
+let store: PersistedStore = loadStore();
+const TOKEN_SECRET =
+  process.env.SESSION_SECRET || store.adminSecret || crypto.randomBytes(32).toString('hex');
+
+const AUTH_WINDOW_MS = 5 * 60 * 1000;
+const AUTH_MAX_FAILURES = 12;
+const authFailureBuckets = new Map<string, number[]>();
+
+function getClientKey(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function isAuthRateLimited(req: Request): boolean {
+  const key = getClientKey(req);
+  const cutoff = Date.now() - AUTH_WINDOW_MS;
+  const recent = (authFailureBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (recent.length > 0) {
+    authFailureBuckets.set(key, recent);
+  } else {
+    authFailureBuckets.delete(key);
+  }
+  return recent.length >= AUTH_MAX_FAILURES;
+}
+
+function recordAuthFailure(req: Request): void {
+  const key = getClientKey(req);
+  const cutoff = Date.now() - AUTH_WINDOW_MS;
+  const recent = (authFailureBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  recent.push(Date.now());
+  authFailureBuckets.set(key, recent);
+}
+
+function clearAuthFailures(req: Request): void {
+  authFailureBuckets.delete(getClientKey(req));
+}
+
+function saveStore(): void {
+  ensureStorageDirs();
+  fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf-8');
+}
+
+function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyScryptHash(passcode: string, storedHash: string): boolean {
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(passcode, salt, 64);
+  const expected = Buffer.from(keyHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function verifyEnvOrClaimedAdminPasscode(passcode: string): boolean {
+  const envPass = process.env.ADMIN_PASSCODE?.trim();
+  if (envPass) {
+    const a = Buffer.from(passcode, 'utf-8');
+    const b = Buffer.from(envPass, 'utf-8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  if (store.adminPasscodeHash) {
+    return verifyScryptHash(passcode, store.adminPasscodeHash);
+  }
+  return false;
+}
+
+function signAdminToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'admin',
+      iat: Date.now(),
+      exp: Date.now() + 12 * 60 * 60 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', TOKEN_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf-8');
+  const b = Buffer.from(expectedSig, 'utf-8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      exp?: number;
+    };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function verifyOperatorPin(pin: string): boolean {
+  if (!store.settings.operatorPin) return true;
+  const a = Buffer.from(pin.trim(), 'utf-8');
+  const b = Buffer.from(store.settings.operatorPin, 'utf-8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function isAdminAuthenticated(req: Request): boolean {
+  const auth = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/.exec(auth);
+  if (match && verifyAdminToken(match[1])) {
+    return true;
+  }
+  const cookies = parseCookies(req);
+  const adminCookie = cookies[ADMIN_COOKIE_NAME];
+  if (adminCookie && verifyAdminToken(adminCookie)) {
+    return true;
+  }
+  return false;
+}
+
+function setAdminSessionCookie(req: Request, res: Response, token: string | null): void {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const isHttps =
+    req.secure ||
+    (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https');
+  const parts = [
+    `${ADMIN_COOKIE_NAME}=${token ? encodeURIComponent(token) : ''}`,
+    'Path=/',
+    'HttpOnly',
+    token ? 'Max-Age=43200' : 'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  const auth = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/.exec(auth);
+  if (match && verifyAdminToken(match[1])) {
+    next();
+    return;
+  }
+  const cookies = parseCookies(req);
+  const adminCookie = cookies[ADMIN_COOKIE_NAME];
+  if (adminCookie && verifyAdminToken(adminCookie)) {
+    const method = req.method.toUpperCase();
+    const isStateChanging =
+      method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+    if (isStateChanging && !isValidCookieOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin' });
+      return;
+    }
+    next();
+    return;
+  }
+  res.status(401).json({ error: 'Admin authentication required' });
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const pair of header.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const k = pair.slice(0, idx).trim();
+    const v = pair.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function signBoothCookieToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      role: 'booth',
+      epoch: boothLockEpoch,
+      iat: Date.now(),
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', BOOT_AUTH_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyBoothCookieToken(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', BOOT_AUTH_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf-8');
+  const b = Buffer.from(expectedSig, 'utf-8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      role?: string;
+      epoch?: number;
+    };
+    return parsed.role === 'booth' && parsed.epoch === boothLockEpoch;
+  } catch {
+    return false;
+  }
+}
+
+function setBoothSessionCookie(req: Request, res: Response, token: string | null): void {
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const isHttps =
+    req.secure ||
+    (typeof forwardedProto === 'string' && forwardedProto.split(',')[0].trim() === 'https');
+  const parts = [
+    `${BOOTH_COOKIE_NAME}=${token ? encodeURIComponent(token) : ''}`,
+    'Path=/',
+    'HttpOnly',
+  ];
+  if (!token) {
+    parts.push('Max-Age=0');
+  }
+  if (isHttps) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function isValidCookieOrigin(req: Request): boolean {
+  if (req.headers['x-requested-with'] === 'ClickMadi') return true;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  const forwardedHost = req.headers['x-forwarded-host'];
+  const expectedHost =
+    typeof forwardedHost === 'string' && forwardedHost.trim()
+      ? forwardedHost.split(',')[0].trim()
+      : req.get('host') || '';
+  try {
+    const parsedOrigin = new URL(origin);
+    return parsedOrigin.host === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+function isBoothAuthenticated(req: Request): boolean {
+  const cookies = parseCookies(req);
+  const boothToken = cookies[BOOTH_COOKIE_NAME];
+  if (boothToken && verifyBoothCookieToken(boothToken)) return true;
+  const auth = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/.exec(auth);
+  if (match && verifyAdminToken(match[1])) return true;
+  return false;
+}
+
+function requireBoothOrAdminAuth(req: Request, res: Response, next: NextFunction): void {
+  if (!isBoothAuthenticated(req)) {
+    res.status(401).json({ error: 'Booth login required' });
+    return;
+  }
+  const method = req.method.toUpperCase();
+  const isStateChanging =
+    method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+  const hasBearer = /^Bearer\s+.+$/.test(req.headers.authorization || '');
+  if (isStateChanging && !hasBearer && !isValidCookieOrigin(req)) {
+    res.status(403).json({ error: 'Invalid request origin' });
+    return;
+  }
+  next();
+}
+
+function publicSettings(settings: KioskSettings) {
+  const { operatorPin, ...rest } = settings;
+  return {
+    ...rest,
+    hasPin: Boolean(operatorPin && operatorPin.length > 0),
+    razorpayConfigured: isRazorpayConfigured(),
+    remoteWatchCamera,
+  };
+}
+
+function resolveImagePath(token: string): string | null {
+  if (!/^[a-f0-9]+$/i.test(token)) return null;
+  const resolved = path.resolve(IMAGES_DIR, `${token}.png`);
+  if (!resolved.startsWith(IMAGES_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+// Authoritative Live Telemetry & SSE Subscribers
+let liveTelemetry: LiveKioskTelemetry = {
+  online: false,
+  lastSeen: new Date().toISOString(),
+  screen: 'ATTRACT',
+  activeSessionId: null,
+  pendingAmountInr: null,
+  format: null,
+  quantity: null,
+  style: null,
+  poseIndex: 0,
+  poseTotal: 0,
+  cameraStatus: 'idle',
+  cameraError: null,
+  cameraMonitorActive: false,
+  liveFrameDataUrl: null,
+  retakeUsed: false,
+  outOfService: store.settings.outOfService,
+};
+
+const kioskSseClients = new Set<Response>();
+const adminSseClients = new Set<Response>();
+const appLockSseClients = new Set<Response>();
+
+function broadcastSse(clients: Set<Response>, event: string, data: unknown): void {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of clients) {
+    try {
+      res.write(payload);
+    } catch {
+      clients.delete(res);
+    }
+  }
+}
+
+function pushActivity(type: string, message: string, sessionId?: string): void {
+  const item: ActivityLogItem = {
+    id: crypto.randomUUID(),
+    type,
+    message,
+    sessionId,
+    createdAt: new Date().toISOString(),
+  };
+  store.activity.unshift(item);
+  if (store.activity.length > 200) {
+    store.activity = store.activity.slice(0, 200);
+  }
+  broadcastSse(adminSseClients, 'activity', item);
+}
+
+function sendRemoteCommandToKiosk(type: RemoteCommandType, payload?: Record<string, unknown>): RemoteCommand {
+  const cmd: RemoteCommand = {
+    id: crypto.randomUUID(),
+    type,
+    payload,
+    issuedAt: new Date().toISOString(),
+  };
+  broadcastSse(kioskSseClients, 'command', cmd);
+  return cmd;
+}
+
+function markPaymentPaid(
+  payment: PaymentRecord,
+  gatewayPaymentId: string,
+  source: string
+): { session: KioskSession | undefined; latePayment: boolean } {
+  const session = store.sessions.find((s) => s.id === payment.sessionId);
+  if (payment.status === 'paid') {
+    return { session, latePayment: false };
+  }
+
+  const nowIso = new Date().toISOString();
+  const GRACE_MS = 5 * 60 * 1000;
+  const expiresAtMs = new Date(payment.expiresAt).getTime();
+  const pastGrace = expiresAtMs + GRACE_MS <= Date.now();
+  const isCancelledOrClosed =
+    session?.status === 'cancelled' ||
+    session?.status === 'printed' ||
+    session?.status === 'refunded' ||
+    payment.status === 'refunded';
+
+  const isExpired =
+    source === 'sandbox_late' ||
+    isCancelledOrClosed ||
+    pastGrace;
+
+  if (isExpired) {
+    payment.status = 'needs_refund';
+    payment.gatewayPaymentId = gatewayPaymentId;
+    payment.paidAt = nowIso;
+    if (session) {
+      session.status = 'needs_refund';
+      session.updatedAt = nowIso;
+      session.events.push({
+        id: crypto.randomUUID(),
+        type: 'late_payment_needs_refund',
+        payload: { gatewayPaymentId, source },
+        createdAt: nowIso,
+      });
+    }
+    saveStore();
+    pushActivity(
+      'payment_warning',
+      `Late payment ₹${payment.amountInr} flagged for refund (${source})`,
+      payment.sessionId
+    );
+    broadcastSse(adminSseClients, 'payment_update', { payment, session });
+    return { session, latePayment: true };
+  }
+
+  payment.status = 'paid';
+  payment.gatewayPaymentId = gatewayPaymentId;
+  payment.paidAt = nowIso;
+
+  if (session) {
+    session.status = 'paid';
+    session.updatedAt = nowIso;
+    session.events.push({
+      id: crypto.randomUUID(),
+      type: 'payment_confirmed',
+      payload: { amountInr: payment.amountInr, gatewayPaymentId, source },
+      createdAt: nowIso,
+    });
+  }
+  saveStore();
+  pushActivity(
+    'payment_paid',
+    `Payment confirmed: ₹${payment.amountInr} via ${payment.gateway} (${source})`,
+    payment.sessionId
+  );
+  broadcastSse(adminSseClients, 'payment_update', { payment, session });
+  sendRemoteCommandToKiosk('CONFIRM_PAYMENT', { sessionId: payment.sessionId });
+  if (payment.gateway === 'razorpay' && payment.orderId.startsWith('qr_') && isRazorpayConfigured()) {
+    void getPaymentGateway('razorpay').closeQrCode?.(payment.orderId);
+  }
+  return { session, latePayment: false };
+}
+
+function purgeExpiredImagesAndOrders(): void {
+  const now = Date.now();
+  let changed = false;
+
+  for (const session of store.sessions) {
+    if (session.hasImage && new Date(session.expiresAt).getTime() <= now) {
+      const imgPath = resolveImagePath(session.galleryToken);
+      if (imgPath && fs.existsSync(imgPath)) {
+        try {
+          fs.unlinkSync(imgPath);
+        } catch {
+          // ignore
+        }
+      }
+      session.hasImage = false;
+      changed = true;
+    }
+  }
+
+  for (const payment of store.payments) {
+    if (payment.status === 'pending' && new Date(payment.expiresAt).getTime() <= now) {
+      payment.status = 'expired';
+      if (payment.gateway === 'razorpay' && isRazorpayConfigured()) {
+        void getPaymentGateway('razorpay').closeQrCode?.(payment.orderId);
+      }
+      const session = store.sessions.find((s) => s.id === payment.sessionId);
+      if (session && session.status === 'awaiting_payment') {
+        session.status = 'expired';
+        session.updatedAt = new Date().toISOString();
+        session.events.push({
+          id: crypto.randomUUID(),
+          type: 'payment_expired',
+          createdAt: session.updatedAt,
+        });
+        broadcastSse(adminSseClients, 'payment_update', { payment, session });
+      }
+      changed = true;
+    }
+  }
+
+  // Mark kiosk offline if no heartbeat for 15s
+  if (liveTelemetry.online && now - new Date(liveTelemetry.lastSeen).getTime() > 15000) {
+    liveTelemetry = { ...liveTelemetry, online: false };
+    broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+  }
+
+  if (changed) {
+    saveStore();
+  }
+}
+
+function getPublicOrigin(req: Request): string {
+  if (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL') {
+    return process.env.APP_URL.replace(/\/$/, '');
+  }
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  const proto =
+    typeof forwardedProto === 'string' && forwardedProto.trim()
+      ? forwardedProto.split(',')[0].trim()
+      : req.protocol;
+  return `${proto}://${req.get('host')}`;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  // Private application headers: block search indexing, hide referrer leakage, enforce strict MIME handling
+  app.use((req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
+    res.setHeader(
+      'Referrer-Policy',
+      req.path.startsWith('/pay/') ? 'strict-origin-when-cross-origin' : 'no-referrer'
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Permissions-Policy', 'camera=(self), fullscreen=(self)');
+    if (req.path.startsWith('/api/') && !req.path.startsWith('/api/gallery/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
+  app.get('/robots.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.send('User-agent: *\nDisallow: /\n');
+  });
+
+  // Android APK direct download endpoints
+  app.get(
+    ['/api/download/apk', '/download/clickmadi.apk', '/ClickMadi-Kiosk.apk', '/clickmadi.apk'],
+    (_req, res) => {
+      const candidates = [
+        path.resolve(process.cwd(), 'public', 'ClickMadi-Kiosk.apk'),
+        path.resolve(process.cwd(), 'public', 'download', 'clickmadi.apk'),
+        path.resolve(process.cwd(), 'android', 'bin', 'ClickMadi-Kiosk.apk'),
+      ];
+      const apkPath = candidates.find((p) => fs.existsSync(p));
+      if (!apkPath) {
+        res.status(404).json({ error: 'APK file not found. Run bash scripts/build-apk.sh to build.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="ClickMadi-Kiosk.apk"');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(apkPath);
+    }
+  );
+
+  // Android Trusted Web Activity (TWA / APK) verification endpoint
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    const packageName = (process.env.ANDROID_PACKAGE_NAME || 'com.clickmadi.kiosk').trim();
+    const fingerprintsRaw = (process.env.ANDROID_SHA256_CERT || '').trim();
+    const fingerprints = fingerprintsRaw
+      ? fingerprintsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : ['9B:71:B1:10:3E:08:F2:A4:FF:A9:E4:2F:9D:48:2A:B6:96:FA:9C:07:6C:70:70:2F:37:FC:8D:67:52:E4:80:D6'];
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.json([
+      {
+        relation: ['delegate_permission/common.handle_all_urls'],
+        target: {
+          namespace: 'android_app',
+          package_name: packageName,
+          sha256_cert_fingerprints: fingerprints,
+        },
+      },
+    ]);
+  });
+
+  // Razorpay webhook needs raw body for HMAC verification
+  app.post(
+    '/api/v1/webhooks/payment',
+    express.raw({ type: 'application/json' }),
+    (req, res) => {
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
+      const signature =
+        typeof req.headers['x-razorpay-signature'] === 'string'
+          ? req.headers['x-razorpay-signature']
+          : '';
+
+      if (!verifyRazorpaySignature(rawBody, signature)) {
+        res.status(401).json({ error: 'Invalid webhook signature' });
+        return;
+      }
+
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(rawBody.toString('utf-8')) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ error: 'Invalid JSON payload' });
+        return;
+      }
+
+      const eventName = typeof payload.event === 'string' ? payload.event : '';
+      if (
+        eventName !== 'qr_code.credited' &&
+        eventName !== 'payment.captured' &&
+        eventName !== 'payment_link.paid' &&
+        eventName !== 'order.paid'
+      ) {
+        res.json({ ok: true, ignored: eventName });
+        return;
+      }
+
+      const payloadObj = (payload.payload || {}) as Record<string, Record<string, Record<string, unknown>>>;
+      const paymentEntity = payloadObj.payment?.entity;
+      const qrEntity = payloadObj.qr_code?.entity;
+      const plinkEntity = payloadObj.payment_link?.entity;
+      const orderEntity = payloadObj.order?.entity;
+
+      const gatewayPaymentId = typeof paymentEntity?.id === 'string' ? paymentEntity.id : '';
+      const qrId =
+        (typeof qrEntity?.id === 'string' && qrEntity.id) ||
+        (typeof plinkEntity?.id === 'string' && plinkEntity.id) ||
+        (typeof orderEntity?.id === 'string' && orderEntity.id) ||
+        (typeof paymentEntity?.order_id === 'string' ? paymentEntity.order_id : '') ||
+        (typeof paymentEntity?.qr_code_id === 'string' ? paymentEntity.qr_code_id : '');
+      const amountPaise = typeof paymentEntity?.amount === 'number' ? paymentEntity.amount : 0;
+
+      if (!gatewayPaymentId) {
+        res.status(400).json({ error: 'Missing payment id' });
+        return;
+      }
+
+      // Idempotency check
+      const existingByGatewayId = store.payments.find(
+        (p) => p.gatewayPaymentId === gatewayPaymentId
+      );
+      if (existingByGatewayId) {
+        res.json({ ok: true, idempotent: true });
+        return;
+      }
+
+      const notes = (paymentEntity?.notes || qrEntity?.notes || {}) as Record<string, unknown>;
+      const sessionIdFromNotes = typeof notes.session_id === 'string' ? notes.session_id : '';
+      const payment = store.payments.find(
+        (p) => (qrId && p.orderId === qrId) || (sessionIdFromNotes && p.sessionId === sessionIdFromNotes)
+      );
+
+      if (!payment) {
+        res.status(404).json({ error: 'Matching payment order not found' });
+        return;
+      }
+
+      if (Math.round(payment.amountInr * 100) !== amountPaise) {
+        pushActivity(
+          'payment_mismatch',
+          `Webhook amount mismatch: expected ₹${payment.amountInr}, got ₹${amountPaise / 100}`,
+          payment.sessionId
+        );
+        res.status(400).json({ error: 'Amount mismatch' });
+        return;
+      }
+
+      markPaymentPaid(payment, gatewayPaymentId, 'razorpay_webhook');
+      res.json({ ok: true });
+    }
+  );
+
+  app.use(express.json({ limit: '30mb' }));
+
+  setInterval(purgeExpiredImagesAndOrders, 10000);
+  purgeExpiredImagesAndOrders();
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, time: new Date().toISOString() });
+  });
+
+  // --- Private Application One-Time Login (resets on switch-off / restart / lock) ---
+  app.get('/api/app/auth-status', (req, res) => {
+    const envManaged = Boolean(process.env.ADMIN_PASSCODE?.trim());
+    const needsSetup = !envManaged && !store.adminPasscodeHash;
+    res.json({
+      authenticated: isBoothAuthenticated(req),
+      needsSetup,
+      envManaged,
+      privateApp: true,
+      brandName: store.settings.brandName,
+      remoteUnlockReady: Date.now() < pendingRemoteUnlockUntil,
+    });
+  });
+
+  app.get('/api/app/lock-events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    appLockSseClients.add(res);
+    if (Date.now() < pendingRemoteUnlockUntil) {
+      res.write(`event: unlock\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+    }
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      appLockSseClients.delete(res);
+    });
+  });
+
+  app.post('/api/app/claim-remote-unlock', (req, res) => {
+    if (!isValidCookieOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin' });
+      return;
+    }
+    if (Date.now() >= pendingRemoteUnlockUntil) {
+      res.status(403).json({ error: 'No pending remote unlock' });
+      return;
+    }
+    pendingRemoteUnlockUntil = 0;
+    store.settings.kioskLocked = true;
+    saveStore();
+    setBoothSessionCookie(req, res, signBoothCookieToken());
+    pushActivity('app_unlocked', 'Private booth turned ON remotely (kiosk screen locked)');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/app/bootstrap', (req, res) => {
+    if (!isValidCookieOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin' });
+      return;
+    }
+    if (process.env.ADMIN_PASSCODE?.trim() || store.adminPasscodeHash) {
+      res.status(409).json({ error: 'App passcode already configured' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (passcode.length < 4) {
+      res.status(400).json({ error: 'Passcode must be at least 4 characters' });
+      return;
+    }
+    store.adminPasscodeHash = hashPasscode(passcode);
+    store.settings.kioskLocked = true;
+    saveStore();
+    setBoothSessionCookie(req, res, signBoothCookieToken());
+    pushActivity('app_unlocked', 'Private booth passcode claimed and kiosk locked to screen');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/app/login', (req, res) => {
+    if (!isValidCookieOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin' });
+      return;
+    }
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({ error: 'Too many failed attempts. Try again in 5 minutes.' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!verifyEnvOrClaimedAdminPasscode(passcode)) {
+      recordAuthFailure(req);
+      res.status(401).json({ error: 'Invalid passcode' });
+      return;
+    }
+    clearAuthFailures(req);
+    pendingRemoteUnlockUntil = 0;
+    store.settings.kioskLocked = true;
+    saveStore();
+    setBoothSessionCookie(req, res, signBoothCookieToken());
+    pushActivity('app_unlocked', 'Private booth unlocked in fixed kiosk mode');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/app/logout', requireBoothOrAdminAuth, (req, res) => {
+    boothLockEpoch += 1;
+    pendingRemoteUnlockUntil = 0;
+    remoteWatchCamera = false;
+    setBoothSessionCookie(req, res, null);
+    liveTelemetry = {
+      ...liveTelemetry,
+      online: false,
+      screen: 'ATTRACT',
+      activeSessionId: null,
+      pendingAmountInr: null,
+      cameraStatus: 'idle',
+      cameraError: null,
+      cameraMonitorActive: false,
+      liveFrameDataUrl: null,
+    };
+    sendRemoteCommandToKiosk('LOCK_BOOTH');
+    broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+    pushActivity('booth_locked', 'Booth switched off / locked (re-login required)');
+    res.json({ ok: true });
+  });
+
+  app.get('/api/config', requireBoothOrAdminAuth, (_req, res) => {
+    res.json(publicSettings(store.settings));
+  });
+
+  // --- Kiosk Tablet Real-Time Endpoints ---
+  app.get('/api/realtime/kiosk', requireBoothOrAdminAuth, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    kioskSseClients.add(res);
+    res.write(`event: config\ndata: ${JSON.stringify(publicSettings(store.settings))}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      kioskSseClients.delete(res);
+    });
+  });
+
+  app.post('/api/kiosk/telemetry', requireBoothOrAdminAuth, (req, res) => {
+    const body = req.body as Partial<LiveKioskTelemetry>;
+    const frame =
+      typeof body.liveFrameDataUrl === 'string' &&
+      /^data:image\/(jpeg|png|webp);base64,/.test(body.liveFrameDataUrl) &&
+      body.liveFrameDataUrl.length < 450000
+        ? body.liveFrameDataUrl
+        : body.liveFrameDataUrl === null
+          ? null
+          : liveTelemetry.liveFrameDataUrl;
+
+    const cameraError =
+      body.cameraError === null
+        ? null
+        : typeof body.cameraError === 'string'
+          ? body.cameraError.slice(0, 180)
+          : liveTelemetry.cameraError;
+
+    liveTelemetry = {
+      online: true,
+      lastSeen: new Date().toISOString(),
+      screen: body.screen || liveTelemetry.screen,
+      activeSessionId:
+        body.activeSessionId !== undefined ? body.activeSessionId : liveTelemetry.activeSessionId,
+      pendingAmountInr:
+        body.pendingAmountInr !== undefined
+          ? body.pendingAmountInr
+          : body.screen && body.screen !== 'PAYMENT'
+            ? null
+            : liveTelemetry.pendingAmountInr,
+      format: body.format !== undefined ? body.format : liveTelemetry.format,
+      quantity: body.quantity !== undefined ? body.quantity : liveTelemetry.quantity,
+      style: body.style !== undefined ? body.style : liveTelemetry.style,
+      poseIndex: typeof body.poseIndex === 'number' ? body.poseIndex : liveTelemetry.poseIndex,
+      poseTotal: typeof body.poseTotal === 'number' ? body.poseTotal : liveTelemetry.poseTotal,
+      cameraStatus: body.cameraStatus || liveTelemetry.cameraStatus,
+      cameraError: body.cameraStatus === 'live' || body.cameraStatus === 'simulated' ? null : cameraError,
+      cameraMonitorActive:
+        typeof body.cameraMonitorActive === 'boolean'
+          ? body.cameraMonitorActive
+          : liveTelemetry.cameraMonitorActive,
+      liveFrameDataUrl: frame,
+      retakeUsed: typeof body.retakeUsed === 'boolean' ? body.retakeUsed : liveTelemetry.retakeUsed,
+      outOfService: store.settings.outOfService,
+    };
+
+    broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+    res.json({ ok: true, config: publicSettings(store.settings) });
+  });
+
+  // --- Remote Admin Authentication ---
+  app.get('/api/admin/auth-status', (req, res) => {
+    const envManaged = Boolean(process.env.ADMIN_PASSCODE?.trim());
+    const needsSetup = !envManaged && !store.adminPasscodeHash;
+    res.json({
+      authenticated: isAdminAuthenticated(req),
+      needsSetup,
+      envManaged,
+      privateApp: true,
+    });
+  });
+
+  app.post('/api/admin/bootstrap', (req, res) => {
+    if (process.env.ADMIN_PASSCODE?.trim() || store.adminPasscodeHash) {
+      res.status(409).json({ error: 'Admin passcode already configured' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (passcode.length < 4) {
+      res.status(400).json({ error: 'Passcode must be at least 4 characters' });
+      return;
+    }
+    store.adminPasscodeHash = hashPasscode(passcode);
+    saveStore();
+    const token = signAdminToken();
+    setAdminSessionCookie(req, res, token);
+    pushActivity('admin_setup', 'Remote operator passcode claimed');
+    res.json({ token });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({ error: 'Too many failed attempts. Try again in 5 minutes.' });
+      return;
+    }
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!verifyEnvOrClaimedAdminPasscode(passcode)) {
+      recordAuthFailure(req);
+      res.status(401).json({ error: 'Invalid operator passcode' });
+      return;
+    }
+    clearAuthFailures(req);
+    const token = signAdminToken();
+    setAdminSessionCookie(req, res, token);
+    res.json({ token });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    setAdminSessionCookie(req, res, null);
+    res.json({ ok: true });
+  });
+
+  // --- Protected Remote Admin SSE & Control Routes ---
+  app.get('/api/realtime/admin', requireAdminAuth, (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    adminSseClients.add(res);
+    res.write(
+      `event: init\ndata: ${JSON.stringify({
+        telemetry: liveTelemetry,
+        config: publicSettings(store.settings),
+        activity: store.activity.slice(0, 40),
+      })}\n\n`
+    );
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      adminSseClients.delete(res);
+    });
+  });
+
+  app.get('/api/admin/overview', requireAdminAuth, (req, res) => {
+    const rawTzOffset = Number(req.query.tzOffset);
+    const tzShiftMs = Number.isFinite(rawTzOffset) && Math.abs(rawTzOffset) <= 840 ? -rawTzOffset * 60 * 1000 : 0;
+    const toLocalKey = (iso: string) => new Date(new Date(iso).getTime() + tzShiftMs).toISOString().slice(0, 10);
+    const todayKey = toLocalKey(new Date().toISOString());
+
+    const todaySessions = store.sessions.filter((s) => toLocalKey(s.createdAt) === todayKey);
+    const printedToday = todaySessions.filter((s) => s.status === 'printed');
+    const paidPayments = store.payments.filter((p) => p.status === 'paid');
+    const todayRevenueInr = paidPayments
+      .filter((p) => toLocalKey(p.paidAt || p.createdAt) === todayKey)
+      .reduce((acc, p) => acc + p.amountInr, 0);
+    const totalRevenueInr = paidPayments.reduce((acc, p) => acc + p.amountInr, 0);
+
+    res.json({
+      telemetry: liveTelemetry,
+      config: publicSettings(store.settings),
+      sessions: store.sessions,
+      payments: store.payments,
+      activity: store.activity.slice(0, 60),
+      summary: {
+        totalSessions: store.sessions.length,
+        todayCount: printedToday.length,
+        totalSheetsPrinted: store.sessions
+          .filter((s) => s.status === 'printed')
+          .reduce((acc, s) => acc + s.sheetsCount, 0),
+        todayRevenueInr,
+        totalRevenueInr,
+        pendingRefundsCount: store.payments.filter((p) => p.status === 'needs_refund').length,
+        mediaRemaining: store.settings.mediaRemaining,
+        mediaCapacity: store.settings.mediaCapacity,
+      },
+    });
+  });
+
+  app.post('/api/admin/command', requireAdminAuth, (req, res) => {
+    const type = req.body?.type as RemoteCommandType;
+    const payload = (req.body?.payload || {}) as Record<string, unknown>;
+    const allowed: RemoteCommandType[] = [
+      'RESET_TO_ATTRACT',
+      'START_FREE_SESSION',
+      'START_CUSTOM_SESSION',
+      'CONFIRM_PAYMENT',
+      'TRIGGER_SNAP',
+      'TRIGGER_RETAKE',
+      'FORCE_PRINT',
+      'REPRINT_SESSION',
+      'SET_OUT_OF_SERVICE',
+      'SET_ANNOUNCEMENT',
+      'TOGGLE_CAMERA_MONITOR',
+      'LOCK_BOOTH',
+      'UNLOCK_BOOTH',
+      'ENTER_KIOSK',
+      'EXIT_KIOSK',
+      'RELOAD_CONFIG',
+    ];
+    if (!allowed.includes(type)) {
+      res.status(400).json({ error: 'Unsupported command' });
+      return;
+    }
+
+    if (
+      (type === 'START_FREE_SESSION' || type === 'START_CUSTOM_SESSION') &&
+      store.settings.outOfService
+    ) {
+      store.settings.outOfService = false;
+      liveTelemetry.outOfService = false;
+      saveStore();
+      broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+    }
+
+    if (type === 'SET_OUT_OF_SERVICE') {
+      store.settings.outOfService = Boolean(payload.outOfService);
+      if (typeof payload.message === 'string' && payload.message.trim()) {
+        store.settings.outOfServiceMessage = payload.message.trim();
+      }
+      liveTelemetry.outOfService = store.settings.outOfService;
+      saveStore();
+      broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+    }
+
+    if (type === 'SET_ANNOUNCEMENT') {
+      store.settings.announcement =
+        typeof payload.announcement === 'string' ? payload.announcement.trim().slice(0, 140) : '';
+      saveStore();
+      broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    }
+
+    if (type === 'TOGGLE_CAMERA_MONITOR') {
+      remoteWatchCamera =
+        typeof payload.enabled === 'boolean' ? payload.enabled : !remoteWatchCamera;
+      liveTelemetry.cameraMonitorActive = remoteWatchCamera;
+      if (!remoteWatchCamera) {
+        liveTelemetry.cameraError = null;
+        if (liveTelemetry.screen !== 'CAPTURE' && liveTelemetry.screen !== 'PREVIEW') {
+          liveTelemetry.liveFrameDataUrl = null;
+        }
+      }
+      broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+    }
+
+    if (type === 'LOCK_BOOTH') {
+      boothLockEpoch += 1;
+      pendingRemoteUnlockUntil = 0;
+      remoteWatchCamera = false;
+      liveTelemetry = {
+        ...liveTelemetry,
+        online: false,
+        screen: 'ATTRACT',
+        activeSessionId: null,
+        cameraStatus: 'idle',
+        cameraError: null,
+        cameraMonitorActive: false,
+        liveFrameDataUrl: null,
+      };
+      broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+    }
+
+    if (type === 'UNLOCK_BOOTH') {
+      store.settings.kioskLocked = true;
+      saveStore();
+      pendingRemoteUnlockUntil = Date.now() + 45_000;
+      broadcastSse(appLockSseClients, 'unlock', { ok: true });
+      broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+      pushActivity('remote_command', 'Turn Booth ON armed (booth will unlock in kiosk mode)');
+      res.json({
+        ok: true,
+        command: {
+          id: crypto.randomUUID(),
+          type,
+          issuedAt: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
+    if (type === 'ENTER_KIOSK' || type === 'EXIT_KIOSK') {
+      const locked = type === 'ENTER_KIOSK';
+      store.settings.kioskLocked = locked;
+      saveStore();
+      broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+      broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+      const cmd = sendRemoteCommandToKiosk(type);
+      pushActivity(
+        'remote_command',
+        locked ? 'Admin locked booth to fixed kiosk screen' : 'Admin exited kiosk screen lock'
+      );
+      res.json({ ok: true, command: cmd, config: publicSettings(store.settings) });
+      return;
+    }
+
+    if (type === 'CONFIRM_PAYMENT') {
+      const sid = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+      const payment =
+        (sid
+          ? store.payments.find((p) => p.sessionId === sid && p.status === 'pending')
+          : undefined) || store.payments.find((p) => p.status === 'pending');
+      if (payment) {
+        markPaymentPaid(payment, `remote_${crypto.randomBytes(4).toString('hex')}`, 'remote_operator');
+        pushActivity('remote_command', `Remote operator confirmed payment`);
+        res.json({
+          ok: true,
+          command: {
+            id: crypto.randomUUID(),
+            type,
+            payload,
+            issuedAt: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+    }
+
+    if (type === 'REPRINT_SESSION') {
+      const requestedToken =
+        typeof payload.galleryToken === 'string' ? payload.galleryToken.trim() : '';
+      const targetSession = requestedToken
+        ? store.sessions.find((s) => s.galleryToken === requestedToken && s.hasImage)
+        : store.sessions.find((s) => s.hasImage);
+      if (!targetSession) {
+        res.status(404).json({ error: 'No saved photo available to reprint' });
+        return;
+      }
+      const cmd = sendRemoteCommandToKiosk('REPRINT_SESSION', {
+        galleryToken: targetSession.galleryToken,
+        format: targetSession.format,
+      });
+      pushActivity(
+        'remote_command',
+        `Remote reprint triggered (${targetSession.format})`,
+        targetSession.id
+      );
+      res.json({ ok: true, command: cmd });
+      return;
+    }
+
+    const cmd = sendRemoteCommandToKiosk(type, payload);
+    pushActivity('remote_command', `Remote operator sent: ${type}`);
+    res.json({ ok: true, command: cmd });
+  });
+
+  app.put('/api/admin/remote-config', requireAdminAuth, (req, res) => {
+    const patch = (req.body?.settings ?? req.body ?? {}) as Partial<KioskSettings>;
+    const validationErr = validatePaymentPatch(patch);
+    if (validationErr) {
+      res.status(400).json({ error: validationErr });
+      return;
+    }
+    applySettingsPatch(patch);
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    pushActivity('config_updated', 'Booth configuration updated remotely');
+    res.json(publicSettings(store.settings));
+  });
+
+  app.post('/api/admin/remote-reset-media', requireAdminAuth, (_req, res) => {
+    store.settings.mediaRemaining = store.settings.mediaCapacity;
+    saveStore();
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    pushActivity('media_reset', `Media counter reset to ${store.settings.mediaCapacity} sheets`);
+    res.json(publicSettings(store.settings));
+  });
+
+  app.post('/api/admin/clear-data', requireAdminAuth, (req, res) => {
+    const scope = req.body?.scope === 'all' ? 'all' : 'test_and_expired';
+
+    if (scope === 'all') {
+      store.sessions = [];
+      store.payments = [];
+      store.activity = [];
+      liveTelemetry.activeSessionId = null;
+      liveTelemetry.pendingAmountInr = null;
+
+      try {
+        if (fs.existsSync(IMAGES_DIR)) {
+          for (const file of fs.readdirSync(IMAGES_DIR)) {
+            if (file.endsWith('.png')) {
+              fs.unlinkSync(path.join(IMAGES_DIR, file));
+            }
+          }
+        }
+      } catch {
+        // ignore cleanup error
+      }
+
+      saveStore();
+      pushActivity('data_cleared', 'Cleared all session & payment history');
+      broadcastSse(adminSseClients, 'session_update', { cleared: true });
+      broadcastSse(adminSseClients, 'payment_update', { cleared: true });
+      broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+      res.json({ ok: true, scope, remainingSessions: 0, remainingPayments: 0 });
+      return;
+    }
+
+    const beforeSessions = store.sessions.length;
+    const beforePayments = store.payments.length;
+
+    const mockSessionIds = new Set(
+      store.payments.filter((p) => p.gateway === 'mock').map((p) => p.sessionId)
+    );
+
+    store.sessions = store.sessions.filter((s) => {
+      if (mockSessionIds.has(s.id)) return false;
+      if ((s.status === 'expired' || s.status === 'cancelled') && !s.hasImage) return false;
+      return true;
+    });
+
+    const keptSessionIds = new Set(store.sessions.map((s) => s.id));
+
+    store.payments = store.payments.filter((p) => {
+      if (p.gateway === 'mock') return false;
+      if (p.status === 'expired') return false;
+      if (!keptSessionIds.has(p.sessionId) && p.status !== 'paid' && p.status !== 'refunded' && p.status !== 'needs_refund') {
+        return false;
+      }
+      return true;
+    });
+
+    store.activity = store.activity.filter((item) => {
+      if (item.type === 'payment_error') return false;
+      if (/sandbox/i.test(item.message)) return false;
+      if (item.sessionId && !keptSessionIds.has(item.sessionId)) return false;
+      return true;
+    });
+
+    // Clean orphaned image files not belonging to any kept session
+    const activeImageNames = new Set(
+      store.sessions.filter((s) => s.hasImage).map((s) => `${s.galleryToken}.png`)
+    );
+    try {
+      if (fs.existsSync(IMAGES_DIR)) {
+        for (const file of fs.readdirSync(IMAGES_DIR)) {
+          if (file.endsWith('.png') && !activeImageNames.has(file)) {
+            fs.unlinkSync(path.join(IMAGES_DIR, file));
+          }
+        }
+      }
+    } catch {
+      // ignore cleanup error
+    }
+
+    saveStore();
+    const removedCount =
+      beforeSessions - store.sessions.length + (beforePayments - store.payments.length);
+    pushActivity(
+      'data_cleared',
+      `Cleaned ${removedCount} test/expired record${removedCount === 1 ? '' : 's'}`
+    );
+    broadcastSse(adminSseClients, 'session_update', { cleared: true });
+    broadcastSse(adminSseClients, 'payment_update', { cleared: true });
+    res.json({
+      ok: true,
+      scope,
+      removedCount,
+      remainingSessions: store.sessions.length,
+      remainingPayments: store.payments.length,
+    });
+  });
+
+  // Admin-only endpoint to exit or re-enter fixed kiosk mode (requires Admin session or Admin passcode)
+  app.post('/api/admin/kiosk-mode', (req, res) => {
+    const action = req.body?.action === 'enter' ? 'enter' : req.body?.action === 'exit' ? 'exit' : null;
+    if (!action) {
+      res.status(400).json({ error: 'Invalid action' });
+      return;
+    }
+    const adminAuthed = isAdminAuthenticated(req);
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+    if (!adminAuthed && isAuthRateLimited(req)) {
+      res.status(429).json({ error: 'Too many failed attempts. Try again in 5 minutes.' });
+      return;
+    }
+    const authorized =
+      adminAuthed || (passcode.length > 0 && verifyEnvOrClaimedAdminPasscode(passcode));
+    if (!authorized) {
+      if (passcode.length > 0) recordAuthFailure(req);
+      res.status(401).json({ error: 'Admin portal passcode required to change kiosk lock.' });
+      return;
+    }
+    clearAuthFailures(req);
+    const locked = action === 'enter';
+    store.settings.kioskLocked = locked;
+    saveStore();
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    sendRemoteCommandToKiosk(locked ? 'ENTER_KIOSK' : 'EXIT_KIOSK');
+    pushActivity(
+      'remote_command',
+      locked ? 'Admin locked booth to fixed kiosk screen' : 'Admin exited kiosk screen lock'
+    );
+    res.json({ ok: true, kioskLocked: locked, config: publicSettings(store.settings) });
+  });
+
+  app.post('/api/admin/razorpay-test', requireAdminAuth, async (_req, res) => {
+    const result = await diagnoseRazorpayConnection();
+    res.json(result);
+  });
+
+  app.post('/api/admin/payments/:id/confirm', requireAdminAuth, (req, res) => {
+    const payment = store.payments.find((p) => p.id === req.params.id);
+    if (!payment) {
+      res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+    if (payment.status === 'paid') {
+      res.json({ ok: true, payment });
+      return;
+    }
+    const result = markPaymentPaid(
+      payment,
+      `manual_${crypto.randomBytes(4).toString('hex')}`,
+      'remote_admin_approval'
+    );
+    res.json({ ok: true, payment, ...result });
+  });
+
+  app.post('/api/admin/payments/:id/simulate-test', requireAdminAuth, (req, res) => {
+    const payment = store.payments.find((p) => p.id === req.params.id);
+    if (!payment) {
+      res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+    const scenario = typeof req.body?.scenario === 'string' ? req.body.scenario : 'success';
+    if (scenario === 'late') {
+      payment.expiresAt = new Date(Date.now() - 1000).toISOString();
+    }
+    const result = markPaymentPaid(
+      payment,
+      `sandbox_${crypto.randomBytes(4).toString('hex')}`,
+      `sandbox_${scenario}`
+    );
+    res.json({ ok: true, payment, ...result });
+  });
+
+  app.post('/api/admin/payments/:id/refund', requireAdminAuth, async (req, res) => {
+    const payment = store.payments.find((p) => p.id === req.params.id);
+    if (!payment) {
+      res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : 'Refunded by operator';
+
+    if (payment.gateway === 'razorpay' && payment.gatewayPaymentId && isRazorpayConfigured()) {
+      const adapter = getPaymentGateway('razorpay');
+      if (adapter.refundPayment) {
+        const result = await adapter.refundPayment(payment.gatewayPaymentId, payment.amountInr, note);
+        if (!result.ok) {
+          res.status(502).json({ error: result.error || 'Razorpay refund failed' });
+          return;
+        }
+      }
+    }
+
+    payment.status = 'refunded';
+    payment.refundNote = note;
+    payment.refundedAt = new Date().toISOString();
+
+    const session = store.sessions.find((s) => s.id === payment.sessionId);
+    if (session) {
+      session.status = 'refunded';
+      session.updatedAt = payment.refundedAt;
+      session.events.push({
+        id: crypto.randomUUID(),
+        type: 'payment_refunded',
+        payload: { note },
+        createdAt: payment.refundedAt,
+      });
+    }
+    saveStore();
+    pushActivity('payment_refunded', `Refunded ₹${payment.amountInr}: ${note}`, payment.sessionId);
+    broadcastSse(adminSseClients, 'payment_update', { payment, session });
+    res.json({ ok: true, payment, session });
+  });
+
+  // --- On-Tablet Local Operator Endpoints (Booth session + PIN authenticated) ---
+  app.post('/api/admin/verify-pin', requireBoothOrAdminAuth, (req, res) => {
+    if (isAuthRateLimited(req)) {
+      res.status(429).json({ valid: false, error: 'Too many attempts. Wait 5 minutes.' });
+      return;
+    }
+    const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    const valid = verifyOperatorPin(pin);
+    if (valid) {
+      clearAuthFailures(req);
+    } else {
+      recordAuthFailure(req);
+    }
+    res.json({ valid });
+  });
+
+  app.put('/api/admin/config', requireBoothOrAdminAuth, (req, res) => {
+    const pin =
+      typeof req.headers['x-operator-pin'] === 'string'
+        ? req.headers['x-operator-pin'].trim()
+        : '';
+
+    if (!verifyOperatorPin(pin)) {
+      res.status(401).json({ error: 'Invalid operator PIN' });
+      return;
+    }
+
+    const patch = (req.body?.settings ?? req.body ?? {}) as Partial<KioskSettings>;
+    const validationErr = validatePaymentPatch(patch);
+    if (validationErr) {
+      res.status(400).json({ error: validationErr });
+      return;
+    }
+    applySettingsPatch(patch);
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    pushActivity('config_updated', 'Booth settings updated from Operator Console');
+    res.json(publicSettings(store.settings));
+  });
+
+  app.post('/api/admin/reset-media', requireBoothOrAdminAuth, (req, res) => {
+    const pin =
+      typeof req.headers['x-operator-pin'] === 'string'
+        ? req.headers['x-operator-pin'].trim()
+        : '';
+    if (!verifyOperatorPin(pin)) {
+      res.status(401).json({ error: 'Invalid operator PIN' });
+      return;
+    }
+    store.settings.mediaRemaining = store.settings.mediaCapacity;
+    saveStore();
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    res.json(publicSettings(store.settings));
+  });
+
+  // --- Sessions & Payment Creation ---
+  app.post('/api/sessions', requireBoothOrAdminAuth, (req, res) => {
+    const format: PrintFormat = req.body?.format === 'newspaper' ? 'newspaper' : 'strips';
+    const rawQty = Number(req.body?.quantity);
+    const quantity: StripQuantity | 1 =
+      format === 'newspaper' ? 1 : rawQty === 12 || rawQty === 18 ? rawQty : 6;
+    const style: PhotoStyle =
+      format === 'newspaper' ? 'sepia' : req.body?.style === 'bw' ? 'bw' : 'colour';
+    const forceFree = Boolean(req.body?.forceFree);
+
+    const { priceInr, sheetsCount } = getSessionPriceAndSheets(
+      format,
+      quantity === 1 ? 6 : quantity,
+      store.settings.prices,
+      store.settings.privateMode || forceFree
+    );
+
+    const now = new Date();
+    const expiresAt = new Date(
+      now.getTime() + store.settings.galleryRetentionHours * 60 * 60 * 1000
+    );
+    const id = crypto.randomUUID();
+    const galleryToken = crypto.randomBytes(6).toString('hex');
+    const initialStatus: SessionStatus =
+      store.settings.privateMode || forceFree ? 'capturing' : 'awaiting_payment';
+
+    const session: KioskSession = {
+      id,
+      format,
+      quantity,
+      style,
+      priceInr,
+      sheetsCount,
+      status: initialStatus,
+      retakeUsed: false,
+      galleryToken,
+      hasImage: false,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      events: [
+        {
+          id: crypto.randomUUID(),
+          type: 'session_created',
+          payload: { format, quantity, style, priceInr, privateMode: store.settings.privateMode || forceFree },
+          createdAt: now.toISOString(),
+        },
+      ],
+    };
+
+    store.sessions.unshift(session);
+    if (store.sessions.length > 250) {
+      store.sessions = store.sessions.slice(0, 250);
+    }
+    saveStore();
+    pushActivity(
+      'session_created',
+      `New ${format} session (${style}${priceInr > 0 ? `, ₹${priceInr}` : ', free'})`,
+      session.id
+    );
+    broadcastSse(adminSseClients, 'session_update', session);
+    res.status(201).json(session);
+  });
+
+  app.post('/api/sessions/:id/payment', requireBoothOrAdminAuth, async (req, res) => {
+    const session = store.sessions.find((s) => s.id === req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    if (session.status === 'paid' || session.priceInr <= 0) {
+      res.json({ alreadyPaid: true, session });
+      return;
+    }
+
+    const mode = store.settings.paymentGateway;
+    const adapter = getPaymentGateway(mode);
+
+    // Reuse existing non-expired pending payment only if gateway matches current config
+    const existing = store.payments.find(
+      (p) =>
+        p.sessionId === session.id &&
+        p.status === 'pending' &&
+        p.gateway === mode &&
+        new Date(p.expiresAt).getTime() > Date.now()
+    );
+    if (existing) {
+      res.json({ payment: existing, session });
+      return;
+    }
+
+    try {
+      const qrResult = await adapter.createQrOrder({
+        sessionId: session.id,
+        amountInr: session.priceInr,
+        description: `${store.settings.brandName} · ${session.format} (${session.quantity})`,
+        expiresInSeconds: store.settings.paymentTimeoutSeconds,
+        upiVpa: store.settings.upiVpa,
+        upiMerchantName: store.settings.upiMerchantName || store.settings.brandName,
+        publicOrigin: getPublicOrigin(req),
+      });
+
+      const now = new Date();
+      const expiresAt = new Date(
+        now.getTime() + store.settings.paymentTimeoutSeconds * 1000
+      );
+
+      const qrImageApiUrl =
+        qrResult.gateway === 'razorpay' && qrResult.qrImageUrl
+          ? `/api/payments/${encodeURIComponent(qrResult.orderId)}/qr-image`
+          : undefined;
+
+      const payment: PaymentRecord = {
+        id: crypto.randomUUID(),
+        sessionId: session.id,
+        gateway: qrResult.gateway,
+        orderId: qrResult.orderId,
+        amountInr: session.priceInr,
+        status: 'pending',
+        qrPayload: qrResult.qrPayload,
+        qrImageUrl: qrImageApiUrl,
+        createdAt: now.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+      };
+
+      store.payments.unshift(payment);
+      if (store.payments.length > 300) {
+        store.payments = store.payments.slice(0, 300);
+      }
+      session.paymentId = payment.id;
+      session.status = 'awaiting_payment';
+      session.updatedAt = now.toISOString();
+      saveStore();
+
+      pushActivity(
+        'payment_created',
+        `Awaiting ₹${payment.amountInr} via ${payment.gateway}`,
+        session.id
+      );
+      broadcastSse(adminSseClients, 'payment_update', { payment, session });
+      res.status(201).json({ payment, session });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Payment initialization failed';
+      pushActivity('payment_error', `Payment QR failed (${mode}): ${message}`, session.id);
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // Safe server-side QR image proxy (handles Razorpay rzp.io/i/... landing URLs cleanly as PNG)
+  app.get('/api/payments/:orderId/qr-image', async (req, res) => {
+    const payment = store.payments.find(
+      (p) => p.orderId === req.params.orderId || p.id === req.params.orderId
+    );
+    if (!payment) {
+      res.status(404).send('Payment not found');
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (payment.gateway === 'razorpay' && payment.qrPayload.startsWith('https://rzp.io/')) {
+      try {
+        const upstream = await fetch(payment.qrPayload, {
+          redirect: 'follow',
+          headers: {
+            Accept: 'image/png,image/svg+xml,image/*;q=0.9,text/html;q=0.8',
+            'User-Agent': 'ClickMadiKiosk/1.0',
+          },
+        });
+        const contentType = upstream.headers.get('content-type') || '';
+        if (upstream.ok && contentType.startsWith('image/')) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          res.setHeader('Content-Type', contentType);
+          res.send(buf);
+          return;
+        }
+        if (upstream.ok && contentType.includes('text/html')) {
+          const html = await upstream.text();
+          const dataImg = /src=["'](data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([^"']+))["']/i.exec(
+            html
+          );
+          if (dataImg?.[3]) {
+            const mime = dataImg[2] === 'jpg' ? 'image/jpeg' : `image/${dataImg[2]}`;
+            res.setHeader('Content-Type', mime);
+            res.send(Buffer.from(dataImg[3], 'base64'));
+            return;
+          }
+
+          const upiMatch = /(upi:\/\/pay\?[^"'<\s]+)/i.exec(html);
+          if (upiMatch?.[1]) {
+            const cleanUpi = upiMatch[1].replaceAll('&amp;', '&');
+            const upiPng = await QRCode.toBuffer(cleanUpi, { margin: 1, width: 360 });
+            res.setHeader('Content-Type', 'image/png');
+            res.send(upiPng);
+            return;
+          }
+
+          const imgUrls = Array.from(
+            html.matchAll(/<img[^>]+src=["'](https:\/\/[^"']+)["']/gi),
+            (m) => m[1]
+          );
+          const candidateUrl =
+            imgUrls.find((u) => /qr/i.test(u)) ||
+            imgUrls.find((u) => !/logo|icon|favicon/i.test(u));
+          if (candidateUrl) {
+            try {
+              const parsed = new URL(candidateUrl);
+              const allowedHost =
+                parsed.hostname.endsWith('.razorpay.com') ||
+                parsed.hostname === 'rzp.io' ||
+                parsed.hostname.endsWith('.rzp.io') ||
+                parsed.hostname.endsWith('.cloudfront.net') ||
+                parsed.hostname.endsWith('.amazonaws.com');
+              if (allowedHost) {
+                const imgRes = await fetch(parsed.toString(), {
+                  headers: { Accept: 'image/*' },
+                });
+                const imgType = imgRes.headers.get('content-type') || '';
+                if (imgRes.ok && imgType.startsWith('image/')) {
+                  res.setHeader('Content-Type', imgType);
+                  res.send(Buffer.from(await imgRes.arrayBuffer()));
+                  return;
+                }
+              }
+            } catch {
+              // ignore malformed candidate URL
+            }
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+
+    const pngBuffer = await QRCode.toBuffer(payment.qrPayload, {
+      margin: 1,
+      width: 360,
+    });
+    res.setHeader('Content-Type', 'image/png');
+    res.send(pngBuffer);
+  });
+
+  app.post('/api/payments/:orderId/verify-checkout', (req, res) => {
+    const payment = store.payments.find((p) => p.orderId === req.params.orderId);
+    if (!payment) {
+      res.status(404).json({ error: 'Payment not found' });
+      return;
+    }
+    if (payment.status === 'paid') {
+      res.json({ ok: true, alreadyPaid: true });
+      return;
+    }
+    const razorpayOrderId =
+      typeof req.body?.razorpay_order_id === 'string' ? req.body.razorpay_order_id : payment.orderId;
+    const razorpayPaymentId =
+      typeof req.body?.razorpay_payment_id === 'string' ? req.body.razorpay_payment_id : '';
+    const razorpaySignature =
+      typeof req.body?.razorpay_signature === 'string' ? req.body.razorpay_signature : '';
+
+    if (
+      razorpayOrderId !== payment.orderId ||
+      !verifyRazorpayCheckoutSignature(razorpayOrderId, razorpayPaymentId, razorpaySignature)
+    ) {
+      res.status(400).json({ error: 'Invalid payment verification signature' });
+      return;
+    }
+
+    markPaymentPaid(payment, razorpayPaymentId, 'razorpay_checkout');
+    res.json({ ok: true });
+  });
+
+  app.get('/pay/plink-complete', async (req, res) => {
+    const paymentLinkId =
+      typeof req.query.razorpay_payment_link_id === 'string'
+        ? req.query.razorpay_payment_link_id
+        : '';
+    const referenceId =
+      typeof req.query.razorpay_payment_link_reference_id === 'string'
+        ? req.query.razorpay_payment_link_reference_id
+        : '';
+    const linkStatus =
+      typeof req.query.razorpay_payment_link_status === 'string'
+        ? req.query.razorpay_payment_link_status
+        : '';
+    const paymentId =
+      typeof req.query.razorpay_payment_id === 'string' ? req.query.razorpay_payment_id : '';
+    const signature =
+      typeof req.query.razorpay_signature === 'string' ? req.query.razorpay_signature : '';
+
+    const brand = escapeHtml(store.settings.brandName);
+    const payment = paymentLinkId
+      ? store.payments.find((p) => p.orderId === paymentLinkId)
+      : undefined;
+
+    let confirmed = false;
+    let latePayment = false;
+
+    if (payment) {
+      const sigValid = verifyRazorpayPaymentLinkSignature(
+        paymentLinkId,
+        referenceId,
+        linkStatus,
+        paymentId,
+        signature
+      );
+
+      if (sigValid && linkStatus === 'paid') {
+        const result = markPaymentPaid(
+          payment,
+          paymentId || `plink_${paymentLinkId.slice(-8)}`,
+          'razorpay_plink_callback'
+        );
+        confirmed = !result.latePayment;
+        latePayment = result.latePayment;
+      } else if (isRazorpayConfigured()) {
+        try {
+          const check = await getPaymentGateway('razorpay').checkOrderStatus?.(paymentLinkId);
+          if (check?.paid) {
+            const result = markPaymentPaid(
+              payment,
+              check.gatewayPaymentId || paymentId || `plink_${paymentLinkId.slice(-8)}`,
+              'razorpay_plink_callback'
+            );
+            confirmed = !result.latePayment;
+            latePayment = result.latePayment;
+          }
+        } catch {
+          // ignore transient check failure
+        }
+      }
+    }
+
+    if (confirmed) {
+      res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${brand} — Payment Confirmed</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0F0E0C; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
+    .card { max-width:420px; width:100%; background:#1A1815; border:1px solid #10b981; border-radius:20px; padding:34px 26px; display:flex; flex-direction:column; gap:14px; box-shadow:0 24px 60px rgba(0,0,0,0.55); }
+    .check { width:56px; height:56px; margin:0 auto 4px; border-radius:50%; background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.5); color:#34d399; font-size:28px; display:flex; align-items:center; justify-content:center; }
+    h1 { margin:0; font-size:26px; color:#34d399; }
+    p { margin:0; color:#d7d0c3; line-height:1.55; font-size:15px; }
+    .hint { font-size:13px; color:#9d9587; padding-top:8px; border-top:1px solid #2b2721; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="check">✓</div>
+    <h1>Payment Confirmed!</h1>
+    <p>Look up at the ${brand} booth screen — your camera session is starting automatically.</p>
+    <p class="hint">You can close this tab or switch back to your phone home screen.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${brand} — Payment Status</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0F0E0C; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
+    .card { max-width:420px; width:100%; background:#1A1815; border:1px solid #2e2a24; border-radius:20px; padding:34px 26px; display:flex; flex-direction:column; gap:14px; }
+    h1 { margin:0; font-size:24px; color:#fbbf24; }
+    p { margin:0; color:#d7d0c3; line-height:1.55; font-size:15px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${latePayment ? 'Session Closed' : 'Payment Check Pending'}</h1>
+    <p>${
+      latePayment
+        ? 'This session closed before payment completed and has been flagged for refund.'
+        : `Check the ${brand} booth screen — if you just paid, tap "I Have Paid" on the booth.`
+    }</p>
+  </div>
+</body>
+</html>`);
+  });
+
+  app.get('/pay/:orderId', (req, res) => {
+    purgeExpiredImagesAndOrders();
+    const orderId = req.params.orderId;
+    const payment = store.payments.find((p) => p.orderId === orderId);
+    const brand = escapeHtml(store.settings.brandName);
+    const keyId = getRazorpayPublicKeyId();
+    const pastGrace = payment
+      ? new Date(payment.expiresAt).getTime() + 5 * 60 * 1000 <= Date.now()
+      : true;
+
+    if (!payment || (payment.status === 'expired' && pastGrace) || !keyId) {
+      res.status(404).send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${brand} — Payment Expired</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0F0E0C; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
+    .card { max-width:420px; width:100%; background:#1A1815; border:1px solid #2e2a24; border-radius:16px; padding:32px 24px; }
+    h1 { margin:0 0 12px; font-size:24px; }
+    p { margin:0; color:#b8b1a3; line-height:1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Payment Session Expired</h1>
+    <p>Please tap Generate New QR on the ${brand} kiosk and start a fresh payment.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    if (payment.status === 'paid') {
+      res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${brand} — Payment Confirmed</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0F0E0C; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
+    .card { max-width:420px; width:100%; background:#1A1815; border:1px solid #10b981; border-radius:20px; padding:34px 26px; display:flex; flex-direction:column; gap:14px; }
+    .check { width:56px; height:56px; margin:0 auto 4px; border-radius:50%; background:rgba(16,185,129,0.16); border:1px solid rgba(52,211,153,0.5); color:#34d399; font-size:28px; display:flex; align-items:center; justify-content:center; }
+    h1 { margin:0; font-size:24px; color:#34d399; }
+    p { margin:0; color:#d7d0c3; line-height:1.5; }
+    .hint { font-size:13px; color:#9d9587; padding-top:8px; border-top:1px solid #2b2721; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="check">✓</div>
+    <h1>Payment Confirmed</h1>
+    <p>Your photo booth is starting automatically! Look up at the ${brand} screen.</p>
+    <p class="hint">You can close this page now.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    const session = store.sessions.find((s) => s.id === payment.sessionId);
+    const amountPaise = Math.round(payment.amountInr * 100);
+    const description = session
+      ? `${store.settings.brandName} · ${session.format === 'newspaper' ? 'Newspaper Edition' : 'Photo Strips'}`
+      : `${store.settings.brandName} Photo Session`;
+
+    res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pay ₹${payment.amountInr} — ${brand}</title>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0F0E0C; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
+    .card { max-width:420px; width:100%; background:#1A1815; border:1px solid #2e2a24; border-radius:20px; padding:30px 24px; text-align:center; display:flex; flex-direction:column; gap:18px; }
+    .brand { font-size:13px; text-transform:uppercase; letter-spacing:0.14em; color:#a89f91; }
+    h1 { margin:0; font-size:42px; font-weight:800; color:#f5f2eb; }
+    p { margin:0; color:#c8c0b2; font-size:15px; line-height:1.5; }
+    .btn { width:100%; border:0; border-radius:12px; padding:16px 20px; font-size:17px; font-weight:700; background:#fbbf24; color:#141311; cursor:pointer; }
+    .status { font-size:16px; font-weight:600; color:#34d399; display:none; padding:14px; border-radius:12px; background:rgba(16,185,129,0.12); border:1px solid rgba(52,211,153,0.4); }
+    .hint { font-size:13px; color:#9d9587; display:none; }
+    .err { font-size:14px; color:#fca5a5; display:none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">${brand}</div>
+    <h1>₹${payment.amountInr}</h1>
+    <p>${escapeHtml(description)}. Tap below to pay securely via GPay, PhonePe, Paytm or UPI.</p>
+    <button id="payBtn" class="btn" type="button">Pay ₹${payment.amountInr} Now</button>
+    <div id="statusMsg" class="status">✓ Payment verified! Look up at the ${brand} booth screen — your camera is starting.</div>
+    <div id="closeHint" class="hint">You can close this browser tab now.</div>
+    <div id="errMsg" class="err"></div>
+  </div>
+  <script>
+    (function () {
+      var btn = document.getElementById('payBtn');
+      var statusMsg = document.getElementById('statusMsg');
+      var closeHint = document.getElementById('closeHint');
+      var errMsg = document.getElementById('errMsg');
+      function openCheckout() {
+        if (!window.Razorpay) {
+          errMsg.textContent = 'Loading payment window... tap Pay again in a second.';
+          errMsg.style.display = 'block';
+          return;
+        }
+        errMsg.style.display = 'none';
+        var options = {
+          key: ${JSON.stringify(keyId)},
+          amount: ${amountPaise},
+          currency: 'INR',
+          name: ${JSON.stringify(store.settings.brandName)},
+          description: ${JSON.stringify(description)},
+          order_id: ${JSON.stringify(orderId)},
+          theme: { color: '#FBBF24' },
+          handler: function (response) {
+            btn.disabled = true;
+            btn.textContent = 'Confirming...';
+            fetch('/api/payments/' + encodeURIComponent(${JSON.stringify(orderId)}) + '/verify-checkout', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(response)
+            }).then(function (r) {
+              if (!r.ok) throw new Error('Verification failed');
+              btn.style.display = 'none';
+              statusMsg.style.display = 'block';
+              closeHint.style.display = 'block';
+            }).catch(function () {
+              btn.disabled = false;
+              btn.textContent = 'Pay ₹${payment.amountInr} Now';
+              errMsg.textContent = 'Payment recorded — check the kiosk screen in a moment.';
+              errMsg.style.display = 'block';
+            });
+          }
+        };
+        var rzp = new window.Razorpay(options);
+        rzp.on('payment.failed', function (resp) {
+          errMsg.textContent = (resp && resp.error && resp.error.description) || 'Payment failed. Please try again.';
+          errMsg.style.display = 'block';
+        });
+        rzp.open();
+      }
+      btn.addEventListener('click', openCheckout);
+      window.addEventListener('load', function () {
+        setTimeout(openCheckout, 350);
+      });
+    })();
+  </script>
+</body>
+</html>`);
+  });
+
+  app.get('/api/sessions/:id/payment-status', requireBoothOrAdminAuth, async (req, res) => {
+    const session = store.sessions.find((s) => s.id === req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const payment = store.payments.find((p) => p.sessionId === session.id);
+    const withinGrace = payment
+      ? Date.now() <= new Date(payment.expiresAt).getTime() + 5 * 60 * 1000
+      : false;
+
+    if (
+      payment &&
+      (payment.status === 'pending' || (payment.status === 'expired' && withinGrace)) &&
+      payment.gateway === 'razorpay' &&
+      isRazorpayConfigured()
+    ) {
+      try {
+        const adapter = getPaymentGateway('razorpay');
+        const check = await adapter.checkOrderStatus?.(payment.orderId);
+        if (check?.paid && check.gatewayPaymentId) {
+          markPaymentPaid(payment, check.gatewayPaymentId, 'razorpay_poll');
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }
+
+    const isSessionPaid =
+      session.status === 'paid' ||
+      session.status === 'capturing' ||
+      (payment?.status === 'paid' &&
+        session.status !== 'printed' &&
+        session.status !== 'printing' &&
+        session.status !== 'refunded' &&
+        session.status !== 'needs_refund');
+
+    res.json({
+      status: session.status,
+      paymentStatus: payment?.status || null,
+      paid: isSessionPaid,
+      expired: session.status === 'expired' || payment?.status === 'expired',
+      session: {
+        id: session.id,
+        format: session.format,
+        quantity: session.quantity,
+        style: session.style,
+        priceInr: session.priceInr,
+        sheetsCount: session.sheetsCount,
+        status: session.status,
+        retakeUsed: session.retakeUsed,
+        galleryToken: session.galleryToken,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+        expiresAt: session.expiresAt,
+      },
+      payment: payment
+        ? {
+            id: payment.id,
+            sessionId: payment.sessionId,
+            gateway: payment.gateway,
+            orderId: payment.orderId,
+            amountInr: payment.amountInr,
+            status: payment.status,
+            qrPayload: payment.qrPayload,
+            qrImageUrl: payment.qrImageUrl,
+            expiresAt: payment.expiresAt,
+          }
+        : null,
+    });
+  });
+
+  app.post('/api/sessions/:id/confirm-payment', requireBoothOrAdminAuth, (req, res) => {
+    const session = store.sessions.find((s) => s.id === req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const payment = store.payments.find((p) => p.sessionId === session.id);
+    if (payment && payment.gateway !== 'mock') {
+      res.status(403).json({
+        error: 'Live UPI/Razorpay payments must be confirmed via webhook or Remote Admin Console',
+      });
+      return;
+    }
+    if (payment) {
+      const result = markPaymentPaid(
+        payment,
+        `sandbox_${crypto.randomBytes(4).toString('hex')}`,
+        'kiosk_sandbox_confirm'
+      );
+      res.json(result.session);
+      return;
+    }
+    session.status = 'paid';
+    session.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json(session);
+  });
+
+  app.post('/api/sessions/:id/events', requireBoothOrAdminAuth, (req, res) => {
+    const session = store.sessions.find((s) => s.id === req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const type = typeof req.body?.type === 'string' ? req.body.type : 'state_change';
+    const nextStatus = req.body?.status as SessionStatus | undefined;
+    if (nextStatus) {
+      session.status = nextStatus;
+    }
+    if (req.body?.retakeUsed === true) {
+      session.retakeUsed = true;
+    }
+    session.updatedAt = new Date().toISOString();
+    session.events.push({
+      id: crypto.randomUUID(),
+      type,
+      payload: req.body?.payload,
+      createdAt: session.updatedAt,
+    });
+    saveStore();
+    pushActivity(type, `Session ${session.id.slice(0, 6)}: ${type}`, session.id);
+    broadcastSse(adminSseClients, 'session_update', session);
+    res.json(session);
+  });
+
+  app.post('/api/sessions/:id/final', requireBoothOrAdminAuth, (req, res) => {
+    const session = store.sessions.find((s) => s.id === req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+    const match = /^data:image\/png;base64,(.+)$/.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ error: 'Invalid PNG dataUrl' });
+      return;
+    }
+
+    const imgPath = resolveImagePath(session.galleryToken);
+    if (!imgPath) {
+      res.status(400).json({ error: 'Invalid gallery token' });
+      return;
+    }
+
+    const buffer = Buffer.from(match[1], 'base64');
+    fs.writeFileSync(imgPath, buffer);
+
+    session.hasImage = true;
+    session.status = 'printed';
+    session.updatedAt = new Date().toISOString();
+    session.events.push({
+      id: crypto.randomUUID(),
+      type: 'print_completed',
+      payload: { sheetsCount: session.sheetsCount, bytes: buffer.length },
+      createdAt: session.updatedAt,
+    });
+
+    store.settings.mediaRemaining = Math.max(
+      0,
+      store.settings.mediaRemaining - session.sheetsCount
+    );
+    saveStore();
+
+    pushActivity(
+      'print_completed',
+      `Completed ${session.format} print (${session.sheetsCount} sheet${session.sheetsCount > 1 ? 's' : ''})`,
+      session.id
+    );
+    broadcastSse(adminSseClients, 'session_update', session);
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+
+    const baseUrl =
+      process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
+        ? process.env.APP_URL.replace(/\/$/, '')
+        : `${req.protocol}://${req.get('host')}`;
+
+    res.json({
+      ok: true,
+      token: session.galleryToken,
+      galleryUrl: `${baseUrl}/g/${session.galleryToken}`,
+      imageUrl: `/api/gallery/${session.galleryToken}/image`,
+      session,
+      mediaRemaining: store.settings.mediaRemaining,
+    });
+  });
+
+  // Canon SELPHY CP1500 IPP direct network print (with automatic browser print fallback)
+  app.post('/api/print/selphy', requireBoothOrAdminAuth, async (req, res) => {
+    const token = typeof req.body?.galleryToken === 'string' ? req.body.galleryToken.trim() : '';
+    const copiesRaw = Number(req.body?.copies);
+    const copies = Number.isFinite(copiesRaw) ? Math.max(1, Math.min(5, Math.round(copiesRaw))) : 1;
+    const targetIp = (store.settings.selphyPrinterIp || '').trim();
+
+    const session = token ? store.sessions.find((s) => s.galleryToken === token) : undefined;
+    const imgPath = session && session.hasImage ? resolveImagePath(session.galleryToken) : null;
+
+    if (!targetIp) {
+      res.json({
+        ok: true,
+        mode: 'browser_print',
+        printerModel: 'Canon SELPHY CP1500',
+        copies,
+      });
+      return;
+    }
+
+    // Strict SSRF guard: allow only LAN IPv4 or .local mDNS printer host, block loopback & link-local metadata
+    const sanitizedHost = targetIp.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim();
+    const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(sanitizedHost);
+    const isMdns = /^[a-z0-9-]+\.local$/i.test(sanitizedHost);
+    const blockedHost =
+      !sanitizedHost ||
+      sanitizedHost.startsWith('127.') ||
+      sanitizedHost.startsWith('169.254.') ||
+      sanitizedHost === '0.0.0.0' ||
+      sanitizedHost.toLowerCase() === 'localhost';
+
+    if (blockedHost || (!isIpv4 && !isMdns)) {
+      res.json({
+        ok: true,
+        mode: 'browser_print',
+        printerModel: 'Canon SELPHY CP1500',
+        copies,
+        note: 'Invalid LAN printer IP — using system Canon SELPHY CP1500 print dialog.',
+      });
+      return;
+    }
+
+    if (!imgPath || !fs.existsSync(imgPath)) {
+      res.json({
+        ok: true,
+        mode: 'browser_print',
+        printerModel: 'Canon SELPHY CP1500',
+        copies,
+      });
+      return;
+    }
+
+    try {
+      const imgBuf = fs.readFileSync(imgPath);
+      const ippUri = `ipp://${sanitizedHost}:631/ipp/print`;
+      const buildIppAttr = (tag: number, name: string, value: string): Buffer => {
+        const nBuf = Buffer.from(name, 'utf8');
+        const vBuf = Buffer.from(value, 'utf8');
+        const buf = Buffer.alloc(1 + 2 + nBuf.length + 2 + vBuf.length);
+        let o = 0;
+        buf.writeUInt8(tag, o);
+        o += 1;
+        buf.writeUInt16BE(nBuf.length, o);
+        o += 2;
+        nBuf.copy(buf, o);
+        o += nBuf.length;
+        buf.writeUInt16BE(vBuf.length, o);
+        o += 2;
+        vBuf.copy(buf, o);
+        return buf;
+      };
+      const buildIppInt = (tag: number, name: string, val: number): Buffer => {
+        const nBuf = Buffer.from(name, 'utf8');
+        const buf = Buffer.alloc(1 + 2 + nBuf.length + 2 + 4);
+        let o = 0;
+        buf.writeUInt8(tag, o);
+        o += 1;
+        buf.writeUInt16BE(nBuf.length, o);
+        o += 2;
+        nBuf.copy(buf, o);
+        o += nBuf.length;
+        buf.writeUInt16BE(4, o);
+        o += 2;
+        buf.writeInt32BE(val, o);
+        return buf;
+      };
+
+      const header = Buffer.from([
+        0x02, 0x00, // IPP 2.0
+        0x00, 0x02, // Print-Job
+        0x00, 0x00, 0x00, 0x01, // Request ID
+        0x01, // operation-attributes-tag
+      ]);
+      const ippPayload = Buffer.concat([
+        header,
+        buildIppAttr(0x47, 'attributes-charset', 'utf-8'),
+        buildIppAttr(0x48, 'attributes-natural-language', 'en'),
+        buildIppAttr(0x45, 'printer-uri', ippUri),
+        buildIppAttr(0x42, 'requesting-user-name', store.settings.brandName || 'ClickMadi'),
+        buildIppAttr(0x42, 'job-name', `ClickMadi-${token}`),
+        buildIppAttr(0x49, 'document-format', 'image/png'),
+        Buffer.from([0x02]), // job-attributes-tag
+        buildIppInt(0x21, 'copies', copies),
+        buildIppAttr(0x44, 'media', 'na_index-4x6_4x6in'),
+        Buffer.from([0x03]), // end-of-attributes-tag
+        imgBuf,
+      ]);
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+      const ippRes = await fetch(`http://${sanitizedHost}:631/ipp/print`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/ipp' },
+        body: ippPayload,
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timeout));
+
+      if (ippRes.ok) {
+        pushActivity('printer_ipp', `Sent ${copies} sheet(s) to Canon SELPHY CP1500 (${sanitizedHost})`, session?.id);
+        res.json({
+          ok: true,
+          mode: 'ipp_direct',
+          printerModel: 'Canon SELPHY CP1500',
+          copies,
+          host: sanitizedHost,
+        });
+        return;
+      }
+    } catch {
+      // Fallback gracefully to browser OS Canon SELPHY CP1500 print dialog
+    }
+
+    res.json({
+      ok: true,
+      mode: 'browser_print',
+      printerModel: 'Canon SELPHY CP1500',
+      copies,
+    });
+  });
+
+  app.get('/api/sessions', requireBoothOrAdminAuth, (_req, res) => {
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const todaySessions = store.sessions.filter((s) => s.createdAt.startsWith(todayKey));
+    const printedToday = todaySessions.filter((s) => s.status === 'printed');
+    const totalRevenueInr = store.payments
+      .filter((p) => p.status === 'paid')
+      .reduce((acc, p) => acc + p.amountInr, 0);
+
+    res.json({
+      sessions: store.sessions,
+      summary: {
+        totalSessions: store.sessions.length,
+        todayCount: printedToday.length,
+        totalSheetsPrinted: store.sessions
+          .filter((s) => s.status === 'printed')
+          .reduce((acc, s) => acc + s.sheetsCount, 0),
+        totalRevenueInr,
+        mediaRemaining: store.settings.mediaRemaining,
+        mediaCapacity: store.settings.mediaCapacity,
+      },
+    });
+  });
+
+  app.delete('/api/sessions/:id', requireBoothOrAdminAuth, (req, res) => {
+    const idx = store.sessions.findIndex((s) => s.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    const [removed] = store.sessions.splice(idx, 1);
+    const imgPath = resolveImagePath(removed.galleryToken);
+    if (imgPath && fs.existsSync(imgPath)) {
+      try {
+        fs.unlinkSync(imgPath);
+      } catch {
+        // ignore
+      }
+    }
+    saveStore();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/gallery/:token', (req, res) => {
+    purgeExpiredImagesAndOrders();
+    const session = store.sessions.find((s) => s.galleryToken === req.params.token);
+    if (!session) {
+      res.status(404).json({ error: 'Photo link not found or expired' });
+      return;
+    }
+    const expired = new Date(session.expiresAt).getTime() <= Date.now();
+    res.json({
+      token: session.galleryToken,
+      ready: session.hasImage && !expired,
+      expired,
+      format: session.format,
+      style: session.style,
+      createdAt: session.createdAt,
+      expiresAt: session.expiresAt,
+      brandName: store.settings.brandName,
+      imageUrl: `/api/gallery/${session.galleryToken}/image`,
+    });
+  });
+
+  app.get('/api/gallery/:token/image', (req, res) => {
+    purgeExpiredImagesAndOrders();
+    const session = store.sessions.find((s) => s.galleryToken === req.params.token);
+    if (!session || !session.hasImage) {
+      res.status(404).send('Photo not ready or expired');
+      return;
+    }
+    const imgPath = resolveImagePath(session.galleryToken);
+    if (!imgPath || !fs.existsSync(imgPath)) {
+      res.status(404).send('Image file missing');
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    if (req.query.download === '1') {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="click-madi-${session.galleryToken}.png"`
+      );
+    }
+    fs.createReadStream(imgPath).pipe(res);
+  });
+
+  // Mobile QR landing page
+  app.get('/g/:token', (req, res) => {
+    purgeExpiredImagesAndOrders();
+    const token = req.params.token;
+    const session = store.sessions.find((s) => s.galleryToken === token);
+    const brand = escapeHtml(store.settings.brandName);
+
+    if (!session) {
+      res.status(404).send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${brand} — Link Expired</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#141311; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
+    .card { max-width:420px; background:#1e1c19; border:1px solid #2e2a24; border-radius:16px; padding:32px 24px; }
+    h1 { margin:0 0 12px; font-size:24px; }
+    p { margin:0; color:#b8b1a3; line-height:1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Photo Link Expired</h1>
+    <p>This photo session has expired or is no longer available on the kiosk.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    const imgUrl = `/api/gallery/${encodeURIComponent(token)}/image`;
+    const downloadUrl = `${imgUrl}?download=1`;
+    const formatLabel = session.format === 'newspaper' ? 'Newspaper Edition' : 'Photo Strip';
+    const createdLabel = new Date(session.createdAt).toLocaleString();
+
+    if (!session.hasImage) {
+      res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="2" />
+  <title>Preparing your photo — ${brand}</title>
+  <style>
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#141311; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
+    .card { max-width:420px; background:#1e1c19; border:1px solid #2e2a24; border-radius:16px; padding:32px 24px; }
+    h1 { margin:0 0 12px; font-size:24px; }
+    p { margin:0; color:#b8b1a3; line-height:1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Preparing your photo...</h1>
+    <p>Your ${escapeHtml(formatLabel)} from ${brand} is finishing up. This page refreshes automatically.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Your Photo — ${brand}</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#141311; color:#f5f2eb; min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:24px 16px 40px; }
+    .wrap { width:100%; max-width:520px; display:flex; flex-direction:column; gap:16px; }
+    header { display:flex; justify-content:space-between; align-items:baseline; gap:12px; border-bottom:1px solid #2e2a24; padding-bottom:12px; }
+    .brand { font-size:20px; font-weight:700; letter-spacing:-0.02em; }
+    .meta { font-size:13px; color:#a89f91; text-align:right; }
+    .frame { background:#1e1c19; border:1px solid #2e2a24; border-radius:12px; padding:12px; }
+    img { width:100%; height:auto; display:block; border-radius:8px; }
+    .actions { display:grid; grid-template-columns:1fr; gap:10px; }
+    @media (min-width: 440px) { .actions { grid-template-columns: 1fr 1fr; } }
+    .btn { display:flex; align-items:center; justify-content:center; width:100%; min-height:54px; text-align:center; background:#f59e0b; color:#141311; font-weight:700; font-size:16px; padding:14px 18px; border-radius:12px; text-decoration:none; border:0; cursor:pointer; }
+    .btn-secondary { background:#26231e; color:#f5f2eb; border:1px solid #3a342b; }
+    .note { text-align:center; font-size:13px; color:#8f877a; margin:0; line-height:1.5; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">${brand}</div>
+      <div class="meta">${escapeHtml(formatLabel)} · ${escapeHtml(createdLabel)}</div>
+    </header>
+    <div class="frame">
+      <img src="${imgUrl}" alt="${brand} capture" />
+    </div>
+    <div class="actions">
+      <a class="btn" href="${downloadUrl}" download="click-madi-${escapeHtml(token)}.png">Download PNG</a>
+      <button id="shareBtn" class="btn btn-secondary" type="button">Share Photo</button>
+    </div>
+    <p id="shareHint" class="note">Long-press the photo above to save directly to your camera roll. Link expires in ${store.settings.galleryRetentionHours} hours.</p>
+  </div>
+  <script>
+    (function () {
+      var shareBtn = document.getElementById('shareBtn');
+      var shareHint = document.getElementById('shareHint');
+      if (!shareBtn) return;
+      shareBtn.addEventListener('click', function () {
+        shareBtn.disabled = true;
+        var originalText = shareBtn.textContent;
+        shareBtn.textContent = 'Preparing...';
+        fetch(${JSON.stringify(imgUrl)})
+          .then(function (r) { return r.blob(); })
+          .then(function (blob) {
+            var file = new File([blob], 'click-madi-${escapeHtml(token)}.png', { type: 'image/png' });
+            if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
+              return navigator.share({
+                files: [file],
+                title: ${JSON.stringify(`${store.settings.brandName} Photo`)}
+              });
+            }
+            if (navigator.share) {
+              return navigator.share({
+                title: ${JSON.stringify(`${store.settings.brandName} Photo`)},
+                url: window.location.href
+              });
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              return navigator.clipboard.writeText(window.location.href).then(function () {
+                if (shareHint) shareHint.textContent = 'Photo link copied to clipboard!';
+              });
+            }
+          })
+          .catch(function () {})
+          .finally(function () {
+            shareBtn.disabled = false;
+            shareBtn.textContent = originalText;
+          });
+      });
+    })();
+  </script>
+</body>
+</html>`);
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Click Madi kiosk server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+function validatePaymentPatch(patch: Partial<KioskSettings>): string | null {
+  const privateMode = patch.privateMode ?? store.settings.privateMode;
+  const gateway = patch.paymentGateway ?? store.settings.paymentGateway;
+  const vpa = normalizeUpiVpa(patch.upiVpa ?? store.settings.upiVpa ?? '');
+
+  if (!privateMode && gateway === 'upi_direct' && !/^[a-z0-9._-]{2,}@[a-z0-9.-]{2,}$/i.test(vpa)) {
+    return 'Enter a valid Merchant UPI ID (e.g. name@okaxis or merchant@ybl) for Direct UPI';
+  }
+  if (!privateMode && gateway === 'razorpay' && !isRazorpayConfigured()) {
+    return 'Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in server environment secrets first';
+  }
+  return null;
+}
+
+function applySettingsPatch(
+  patch: Partial<KioskSettings> & { hasPin?: boolean; razorpayConfigured?: boolean }
+): void {
+  const { hasPin: _hasPin, razorpayConfigured: _rzpCfg, ...cleanPatch } = patch;
+  const next: KioskSettings = {
+    ...store.settings,
+    ...cleanPatch,
+    prices: {
+      ...store.settings.prices,
+      ...(cleanPatch.prices || {}),
+    },
+  };
+  if (typeof next.upiVpa === 'string') {
+    next.upiVpa = normalizeUpiVpa(next.upiVpa);
+  }
+
+  next.poseCount = Math.max(1, Math.min(8, Number(next.poseCount) || 3));
+  next.countdownSeconds = Math.max(1, Math.min(10, Number(next.countdownSeconds) || 3));
+  next.idleSeconds = Math.max(10, Math.min(120, Number(next.idleSeconds) || 22));
+  next.thanksSeconds = Math.max(5, Math.min(90, Number(next.thanksSeconds) || 20));
+  next.paymentTimeoutSeconds = Math.max(
+    30,
+    Math.min(600, Number(next.paymentTimeoutSeconds) || 180)
+  );
+  next.galleryRetentionHours = Math.max(
+    1,
+    Math.min(168, Number(next.galleryRetentionHours) || 24)
+  );
+  next.mediaCapacity = Math.max(10, Math.min(2000, Number(next.mediaCapacity) || 200));
+  next.mediaRemaining = Math.max(
+    0,
+    Math.min(next.mediaCapacity, Number(next.mediaRemaining ?? store.settings.mediaRemaining))
+  );
+
+  const allowedThemes = ['cream', 'obsidian', 'blush', 'sage'] as const;
+  if (!allowedThemes.includes(next.stripTheme)) {
+    next.stripTheme = store.settings.stripTheme || 'cream';
+  }
+  next.newspaperSubheadline =
+    typeof next.newspaperSubheadline === 'string'
+      ? next.newspaperSubheadline.trim().slice(0, 140)
+      : store.settings.newspaperSubheadline;
+  next.studioFillLight = Boolean(next.studioFillLight);
+  next.printerProfile =
+    next.printerProfile === 'system_default' ? 'system_default' : 'canon_selphy_cp1500';
+  next.selphyPrinterIp =
+    typeof next.selphyPrinterIp === 'string' ? next.selphyPrinterIp.trim().slice(0, 120) : '';
+  next.kioskLocked =
+    typeof cleanPatch.kioskLocked === 'boolean'
+      ? cleanPatch.kioskLocked
+      : typeof store.settings.kioskLocked === 'boolean'
+        ? store.settings.kioskLocked
+        : true;
+
+  if (typeof patch.operatorPin === 'string' && patch.operatorPin.trim().length >= 4) {
+    next.operatorPin = patch.operatorPin.trim();
+  } else {
+    next.operatorPin = store.settings.operatorPin;
+  }
+
+  store.settings = next;
+  liveTelemetry.outOfService = next.outOfService;
+  saveStore();
+}
+
+startServer();

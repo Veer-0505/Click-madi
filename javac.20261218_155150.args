@@ -1,0 +1,12 @@
+-source
+1.8
+-target
+1.8
+-bootclasspath
+/usr/lib/android-sdk/platforms/android-34/android.jar
+-cp
+/app/applet/android/gen
+-d
+/app/applet/android/bin
+/app/applet/android/gen/com/clickmadi/kiosk/R.java
+/app/applet/android/src/com/clickmadi/kiosk/MainActivity.java

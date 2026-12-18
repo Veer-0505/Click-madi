@@ -1,0 +1,196 @@
+{
+  "settings": {
+    "privateMode": false,
+    "paymentGateway": "upi_direct",
+    "upiVpa": "6360295535-3@axl",
+    "upiMerchantName": "Click Madi Studio",
+    "prices": {
+      "newspaper": 249,
+      "strip_6": 1,
+      "strip_12": 349,
+      "strip_18": 499
+    },
+    "poseCount": 3,
+    "countdownSeconds": 3,
+    "idleSeconds": 22,
+    "thanksSeconds": 20,
+    "paymentTimeoutSeconds": 180,
+    "galleryRetentionHours": 24,
+    "newspaperSize": "5x7",
+    "stripTheme": "cream",
+    "brandName": "Click Madi",
+    "brandFooter": "CLICK MADI STUDIO",
+    "newspaperMasthead": "THE CLICK MADI CHRONICLE",
+    "newspaperHeadline": "SPECIAL EDITION: STUDIO PORTRAIT",
+    "newspaperSubheadline": "Captured live in the private studio booth — keepsake broadsheet front page.",
+    "soundEnabled": true,
+    "autoPrintDialog": true,
+    "printerProfile": "canon_selphy_cp1500",
+    "selphyPrinterIp": "",
+    "studioFillLight": false,
+    "mediaRemaining": 200,
+    "mediaCapacity": 200,
+    "operatorPin": "0505",
+    "cameraFacing": "user",
+    "mirrorPreview": true,
+    "simulatedCamera": false,
+    "outOfService": false,
+    "outOfServiceMessage": "Photo booth temporarily paused by operator. Back shortly.",
+    "kioskLocked": true,
+    "announcement": ""
+  },
+  "adminPasscodeHash": "4b50efe950656eb9bdc16c822de49a5e:a00bf446917a38dbd3ed8a27e25416f7ac5110f9d4112c38b4f7f5e850d317d9f7969b857871221724968c1c19cba78c863d7a0d8488f3e970678f38c6423729",
+  "adminSecret": "ab9f0d8995c739f031e9a4a6ca86070f1c9224cb70052ce55430a4e2c04bda12",
+  "sessions": [
+    {
+      "id": "c081ef11-d58a-4c7d-9638-eb6746d6ecbf",
+      "format": "strips",
+      "quantity": 6,
+      "style": "colour",
+      "priceInr": 1,
+      "sheetsCount": 1,
+      "status": "paid",
+      "retakeUsed": false,
+      "galleryToken": "f6a7b278bbb9",
+      "hasImage": false,
+      "createdAt": "2026-12-17T19:36:40.305Z",
+      "updatedAt": "2026-12-17T19:38:43.546Z",
+      "expiresAt": "2026-12-18T19:36:40.305Z",
+      "events": [
+        {
+          "id": "577b4d6d-bdc0-45f7-b662-4cab914473b6",
+          "type": "session_created",
+          "payload": {
+            "format": "strips",
+            "quantity": 6,
+            "style": "colour",
+            "priceInr": 1,
+            "privateMode": false
+          },
+          "createdAt": "2026-12-17T19:36:40.305Z"
+        },
+        {
+          "id": "c36a0ad4-612c-4624-9d80-6f703eab98ad",
+          "type": "payment_confirmed",
+          "payload": {
+            "amountInr": 1,
+            "gatewayPaymentId": "pay_UDERwlpz8j7ed0",
+            "source": "razorpay_poll"
+          },
+          "createdAt": "2026-12-17T19:38:43.546Z"
+        }
+      ],
+      "paymentId": "4a4e21c2-2d6a-4e50-a971-35ab980105f5"
+    }
+  ],
+  "payments": [
+    {
+      "id": "4a4e21c2-2d6a-4e50-a971-35ab980105f5",
+      "sessionId": "c081ef11-d58a-4c7d-9638-eb6746d6ecbf",
+      "gateway": "razorpay",
+      "orderId": "plink_UDEQ65qRE7Eng3",
+      "amountInr": 1,
+      "status": "paid",
+      "qrPayload": "https://rzp.io/rzp/QiU0qYx",
+      "createdAt": "2026-12-17T19:36:42.875Z",
+      "expiresAt": "2026-12-17T19:39:42.875Z",
+      "gatewayPaymentId": "pay_UDERwlpz8j7ed0",
+      "paidAt": "2026-12-17T19:38:43.546Z"
+    }
+  ],
+  "activity": [
+    {
+      "id": "7704a377-81cf-4e31-8bb3-31c6aa52da0d",
+      "type": "app_unlocked",
+      "message": "Private booth unlocked in fixed kiosk mode",
+      "createdAt": "2026-12-18T11:01:35.008Z"
+    },
+    {
+      "id": "9f7d2634-07ee-4dfb-84e1-aaba87a9ceb2",
+      "type": "media_reset",
+      "message": "Media counter reset to 200 sheets",
+      "createdAt": "2026-12-18T11:01:29.144Z"
+    },
+    {
+      "id": "8869312d-9d1f-4770-bcf2-7a733795504c",
+      "type": "config_updated",
+      "message": "Booth configuration updated remotely",
+      "createdAt": "2026-12-18T11:01:16.891Z"
+    },
+    {
+      "id": "f9ffacff-0c91-414c-b4ea-83d593b8990e",
+      "type": "config_updated",
+      "message": "Booth configuration updated remotely",
+      "createdAt": "2026-12-18T11:01:14.883Z"
+    },
+    {
+      "id": "f7cd1bf6-904e-4b95-9109-6cf35a8bed43",
+      "type": "config_updated",
+      "message": "Booth configuration updated remotely",
+      "createdAt": "2026-12-18T11:01:12.326Z"
+    },
+    {
+      "id": "6c754e34-d83c-4467-b71d-2d53926771a4",
+      "type": "config_updated",
+      "message": "Booth configuration updated remotely",
+      "createdAt": "2026-12-18T11:01:10.766Z"
+    },
+    {
+      "id": "31b35d4e-4faa-4d86-a8fe-07e279188075",
+      "type": "payment_paid",
+      "message": "Payment confirmed: ₹1 via razorpay (razorpay_poll)",
+      "sessionId": "c081ef11-d58a-4c7d-9638-eb6746d6ecbf",
+      "createdAt": "2026-12-17T19:38:43.547Z"
+    },
+    {
+      "id": "97c9f4e6-1aea-4f3c-9c81-1252ce5d01fc",
+      "type": "payment_created",
+      "message": "Awaiting ₹1 via razorpay",
+      "sessionId": "c081ef11-d58a-4c7d-9638-eb6746d6ecbf",
+      "createdAt": "2026-12-17T19:36:42.875Z"
+    },
+    {
+      "id": "8d456ae4-9421-4330-a683-4a2e24bd50d3",
+      "type": "session_created",
+      "message": "New strips session (colour, ₹1)",
+      "sessionId": "c081ef11-d58a-4c7d-9638-eb6746d6ecbf",
+      "createdAt": "2026-12-17T19:36:40.305Z"
+    },
+    {
+      "id": "93ead02f-cf34-4f59-b09c-b2c70ba9d150",
+      "type": "config_updated",
+      "message": "Booth configuration updated remotely",
+      "createdAt": "2026-12-17T19:36:30.399Z"
+    },
+    {
+      "id": "238b988b-fe48-40fd-b4c1-a208f52c5f96",
+      "type": "config_updated",
+      "message": "Booth settings updated from Operator Console",
+      "createdAt": "2026-12-17T19:28:56.365Z"
+    },
+    {
+      "id": "955beba8-3fed-471f-9b64-2739b951a8d9",
+      "type": "remote_command",
+      "message": "Remote operator sent: SET_OUT_OF_SERVICE",
+      "createdAt": "2026-12-17T05:32:27.218Z"
+    },
+    {
+      "id": "1343fba9-6ab8-4d6d-ac50-62e9cd8b48dd",
+      "type": "remote_command",
+      "message": "Remote operator sent: TRIGGER_RETAKE",
+      "createdAt": "2026-12-17T05:28:43.300Z"
+    },
+    {
+      "id": "5ce1cdee-569b-40ce-b393-bb761234a4b4",
+      "type": "remote_command",
+      "message": "Remote operator sent: CONFIRM_PAYMENT",
+      "createdAt": "2026-12-17T05:28:41.944Z"
+    },
+    {
+      "id": "81ac67a0-9c0b-48b2-b9cc-7e5e6d4988bd",
+      "type": "remote_command",
+      "message": "Remote operator sent: START_FREE_SESSION",
+      "createdAt": "2026-12-17T05:28:39.544Z"
+    }
+  ]
+}

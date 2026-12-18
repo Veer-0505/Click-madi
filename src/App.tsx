@@ -1,0 +1,2017 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+import { Lock, Maximize2, ShieldCheck, Volume2, VolumeX } from 'lucide-react';
+import {
+  DEFAULT_KIOSK_SETTINGS,
+  DEFAULT_PHOTO_EDITS,
+  getSessionPriceAndSheets,
+  type KioskSession,
+  type PaymentRecord,
+  type PhotoEditAdjustments,
+  type PhotoStyle,
+  type PrintFormat,
+  type PublicKioskConfig,
+  type RemoteCommand,
+  type StripQuantity,
+} from './lib/kioskTypes';
+import { transitionFlow, type FlowState } from './lib/stateMachine';
+import { composePrintDataUrl } from './lib/printComposer';
+import { playSuccessChime, playTapSound } from './lib/sound';
+import { AppLoginScreen } from './components/AppLoginScreen';
+import { CameraCapture } from './components/CameraCapture';
+import {
+  AttractScreen,
+  FormatScreen,
+  OutOfServiceScreen,
+  PaymentScreen,
+  PreviewScreen,
+  PrintingScreen,
+  QuantityScreen,
+  ThanksScreen,
+} from './components/KioskScreens';
+import { OperatorModal } from './components/OperatorModal';
+import { OfflineIndicator } from './components/PWAInstallButton';
+import { RemoteAdminPortal } from './components/RemoteAdminPortal';
+
+async function compressPreviewForTelemetry(dataUrl: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxWidth = 480;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.65));
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+export default function App() {
+  const [routePath, setRoutePath] = useState<string>(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/'
+  );
+
+  useEffect(() => {
+    const onPopState = () => setRoutePath(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = useCallback((path: string) => {
+    window.history.pushState({}, '', path);
+    setRoutePath(path);
+  }, []);
+
+  if (routePath.startsWith('/admin')) {
+    return (
+      <>
+        <RemoteAdminPortal />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <KioskApp onOpenRemoteAdmin={() => navigate('/admin')} />
+      <OfflineIndicator />
+    </>
+  );
+}
+
+const ACTIVE_FLOW_STORAGE_KEY = 'click_madi_active_session';
+
+interface StoredActiveFlow {
+  sessionId: string;
+  format: PrintFormat;
+  quantity: StripQuantity;
+  style: PhotoStyle;
+  screen: 'PAYMENT' | 'CAPTURE' | 'PREVIEW';
+  retakeUsed: boolean;
+  savedAt: number;
+}
+
+function saveStoredFlow(data: StoredActiveFlow): void {
+  try {
+    sessionStorage.setItem(ACTIVE_FLOW_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearStoredFlow(): void {
+  try {
+    sessionStorage.removeItem(ACTIVE_FLOW_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredFlow(): StoredActiveFlow | null {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_FLOW_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredActiveFlow>;
+    if (
+      !parsed.sessionId ||
+      !parsed.format ||
+      !parsed.screen ||
+      typeof parsed.savedAt !== 'number' ||
+      Date.now() - parsed.savedAt > 30 * 60 * 1000
+    ) {
+      clearStoredFlow();
+      return null;
+    }
+    return parsed as StoredActiveFlow;
+  } catch {
+    return null;
+  }
+}
+
+function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
+  const [appAuth, setAppAuth] = useState<{
+    checked: boolean;
+    authenticated: boolean;
+    needsSetup: boolean;
+    envManaged: boolean;
+    brandName: string;
+  }>({
+    checked: false,
+    authenticated: false,
+    needsSetup: false,
+    envManaged: false,
+    brandName: DEFAULT_KIOSK_SETTINGS.brandName,
+  });
+
+  const [config, setConfig] = useState<PublicKioskConfig>(() => {
+    const { operatorPin: _pin, ...rest } = DEFAULT_KIOSK_SETTINGS;
+    return { ...rest, hasPin: true, razorpayConfigured: false };
+  });
+
+  const [flow, setFlow] = useState<FlowState>({
+    screen: 'ATTRACT',
+    format: null,
+    sessionStatus: null,
+    retakeUsed: false,
+    privateMode: true,
+  });
+
+  const [quantity, setQuantity] = useState<StripQuantity>(6);
+  const [style, setStyle] = useState<PhotoStyle>('colour');
+  const [soundEnabled, setSoundEnabled] = useState(true);
+
+  const [activeSession, setActiveSession] = useState<KioskSession | null>(null);
+  const [capturedPoses, setCapturedPoses] = useState<string[]>([]);
+  const [photoEdits, setPhotoEdits] = useState<PhotoEditAdjustments>(DEFAULT_PHOTO_EDITS);
+  const [composingPreview, setComposingPreview] = useState(false);
+  const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [printImageSrc, setPrintImageSrc] = useState<string | null>(null);
+  const [printCopies, setPrintCopies] = useState<number>(1);
+  const [paymentQrDataUrl, setPaymentQrDataUrl] = useState<string>('');
+  const [paymentQrImageUrl, setPaymentQrImageUrl] = useState<string | undefined>(undefined);
+  const [paymentLinkUrl, setPaymentLinkUrl] = useState<string | null>(null);
+  const [paymentExpiresAtMs, setPaymentExpiresAtMs] = useState<number | null>(null);
+  const [paymentExpired, setPaymentExpired] = useState<boolean>(false);
+  const [checkingPayment, setCheckingPayment] = useState<boolean>(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [initializingFormat, setInitializingFormat] = useState<PrintFormat | null>(null);
+  const [initializingQty, setInitializingQty] = useState<StripQuantity | null>(null);
+  const [galleryQrDataUrl, setGalleryQrDataUrl] = useState<string>('');
+  const [galleryUrl, setGalleryUrl] = useState<string>('');
+
+  const [poseIndex, setPoseIndex] = useState<number>(0);
+  const [snapTriggerSeq, setSnapTriggerSeq] = useState<number>(0);
+  const [cameraStatus, setCameraStatus] = useState<'live' | 'simulated' | 'idle' | 'error'>('idle');
+  const [idleCountdown, setIdleCountdown] = useState<number>(22);
+  const [paymentCountdown, setPaymentCountdown] = useState<number>(180);
+  const [thanksCountdown, setThanksCountdown] = useState<number>(20);
+
+  const [operatorOpen, setOperatorOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenBlocked, setFullscreenBlocked] = useState(false);
+  const [isPrintingActive, setIsPrintingActive] = useState(false);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+  const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const initializingRef = useRef<boolean>(false);
+
+  const flowRef = useRef(flow);
+  const activeSessionRef = useRef(activeSession);
+  const previewDataUrlRef = useRef(previewDataUrl);
+  useEffect(() => {
+    flowRef.current = flow;
+  }, [flow]);
+  useEffect(() => {
+    activeSessionRef.current = activeSession;
+  }, [activeSession]);
+  useEffect(() => {
+    previewDataUrlRef.current = previewDataUrl;
+  }, [previewDataUrl]);
+
+  const checkAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/app/auth-status');
+      if (res.ok) {
+        const data = (await res.json()) as {
+          authenticated: boolean;
+          needsSetup: boolean;
+          envManaged: boolean;
+          brandName?: string;
+        };
+        setAppAuth({
+          checked: true,
+          authenticated: Boolean(data.authenticated),
+          needsSetup: Boolean(data.needsSetup),
+          envManaged: Boolean(data.envManaged),
+          brandName: data.brandName || DEFAULT_KIOSK_SETTINGS.brandName,
+        });
+        return;
+      }
+    } catch {
+      // ignore transient auth check error
+    }
+    setAppAuth((prev) => ({ ...prev, checked: true }));
+  }, []);
+
+  useEffect(() => {
+    void checkAuthStatus();
+  }, [checkAuthStatus]);
+
+  useEffect(() => {
+    if (!appAuth.authenticated) return;
+
+    const params = new URLSearchParams(window.location.search);
+    const resumeFromQuery = params.get('resumeSession');
+    if (resumeFromQuery) {
+      params.delete('resumeSession');
+      const remaining = params.toString();
+      const cleanUrl = remaining ? `${window.location.pathname}?${remaining}` : window.location.pathname;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+
+    const stored = readStoredFlow();
+    const resumeSessionId = resumeFromQuery || stored?.sessionId || null;
+
+    let cancelled = false;
+    (async () => {
+      let loadedConfig: PublicKioskConfig | null = null;
+      try {
+        const res = await fetch('/api/config');
+        if (res.status === 401) {
+          if (!cancelled) setAppAuth((prev) => ({ ...prev, authenticated: false }));
+          return;
+        }
+        if (res.ok) {
+          loadedConfig = (await res.json()) as PublicKioskConfig;
+          if (!cancelled) {
+            setConfig(loadedConfig);
+            setSoundEnabled(loadedConfig.soundEnabled);
+            setFlow((prev) =>
+              prev.screen === 'ATTRACT' ? { ...prev, privateMode: loadedConfig!.privateMode } : prev
+            );
+          }
+        }
+      } catch {
+        // ignore config load failure
+      }
+
+      if (!resumeSessionId || cancelled) return;
+
+      try {
+        const statusRes = await fetch(`/api/sessions/${encodeURIComponent(resumeSessionId)}/payment-status`);
+        if (statusRes.status === 401) {
+          if (!cancelled) setAppAuth((prev) => ({ ...prev, authenticated: false }));
+          return;
+        }
+        if (!statusRes.ok) {
+          clearStoredFlow();
+          return;
+        }
+        const statusData = (await statusRes.json()) as {
+          status?: string;
+          paid?: boolean;
+          expired?: boolean;
+          session?: KioskSession;
+          payment?: PaymentRecord | null;
+        };
+        const srvSession = statusData.session;
+        if (!srvSession || cancelled) return;
+
+        const restoredQty: StripQuantity =
+          srvSession.format === 'newspaper'
+            ? 6
+            : srvSession.quantity === 12 || srvSession.quantity === 18
+              ? srvSession.quantity
+              : 6;
+        const restoredStyle: PhotoStyle = srvSession.style || 'colour';
+
+        if (statusData.paid) {
+          setActiveSession(srvSession);
+          setQuantity(restoredQty);
+          setStyle(restoredStyle);
+          setGalleryUrl(`${window.location.origin}/g/${srvSession.galleryToken}`);
+          setPaymentExpired(false);
+          setPaymentError(null);
+          setFlow({
+            screen: 'CAPTURE',
+            format: srvSession.format,
+            sessionStatus: 'paid',
+            retakeUsed: Boolean(srvSession.retakeUsed),
+            privateMode: loadedConfig?.privateMode ?? false,
+          });
+          return;
+        }
+
+        const canResumePayment =
+          srvSession.status === 'awaiting_payment' ||
+          (Boolean(resumeFromQuery) && srvSession.status === 'expired');
+
+        if (canResumePayment && statusData.payment) {
+          const pay = statusData.payment;
+          setActiveSession(srvSession);
+          setQuantity(restoredQty);
+          setStyle(restoredStyle);
+          setGalleryUrl(`${window.location.origin}/g/${srvSession.galleryToken}`);
+          setPaymentQrImageUrl(pay.qrImageUrl);
+          setPaymentLinkUrl(
+            pay.qrPayload && /^https?:\/\//i.test(pay.qrPayload) ? pay.qrPayload : null
+          );
+          const expMs = pay.expiresAt ? new Date(pay.expiresAt).getTime() : null;
+          setPaymentExpiresAtMs(expMs);
+          setPaymentExpired(Boolean(statusData.expired) || Boolean(expMs && expMs <= Date.now()));
+          if (pay.qrPayload) {
+            const qr = await QRCode.toDataURL(pay.qrPayload, { margin: 2, width: 360 });
+            if (!cancelled) setPaymentQrDataUrl(qr);
+          }
+          if (!cancelled) {
+            setFlow({
+              screen: 'PAYMENT',
+              format: srvSession.format,
+              sessionStatus: srvSession.status,
+              retakeUsed: false,
+              privateMode: loadedConfig?.privateMode ?? false,
+            });
+          }
+          return;
+        }
+
+        clearStoredFlow();
+      } catch {
+        // ignore transient resume error
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [appAuth.authenticated]);
+
+  useEffect(() => {
+    if (
+      activeSession?.id &&
+      flow.format &&
+      (flow.screen === 'PAYMENT' || flow.screen === 'CAPTURE' || flow.screen === 'PREVIEW')
+    ) {
+      saveStoredFlow({
+        sessionId: activeSession.id,
+        format: flow.format,
+        quantity,
+        style: flow.format === 'newspaper' ? 'sepia' : style,
+        screen: flow.screen,
+        retakeUsed: flow.retakeUsed,
+        savedAt: Date.now(),
+      });
+    } else if (flow.screen === 'ATTRACT' || flow.screen === 'THANKS') {
+      clearStoredFlow();
+    }
+  }, [activeSession?.id, flow.format, flow.retakeUsed, flow.screen, quantity, style]);
+
+  const enterKioskScreenLock = useCallback(async () => {
+    try {
+      if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+      }
+      setFullscreenBlocked(false);
+    } catch {
+      setFullscreenBlocked(true);
+    }
+    try {
+      const navAny = navigator as unknown as {
+        keyboard?: { lock?: (keys?: string[]) => Promise<void> };
+      };
+      await navAny.keyboard?.lock?.(['Escape', 'F11', 'F12']);
+    } catch {
+      // ignore if keyboard lock unsupported
+    }
+    try {
+      if ('wakeLock' in navigator && !wakeLockRef.current) {
+        wakeLockRef.current = await navigator.wakeLock.request('screen');
+        setWakeLockActive(true);
+        wakeLockRef.current.addEventListener('release', () => {
+          setWakeLockActive(false);
+        });
+      }
+    } catch {
+      // ignore if wakeLock unsupported
+    }
+  }, []);
+
+  const exitKioskScreenLock = useCallback(async () => {
+    try {
+      const navAny = navigator as unknown as {
+        keyboard?: { unlock?: () => void };
+      };
+      navAny.keyboard?.unlock?.();
+    } catch {
+      // ignore
+    }
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (wakeLockRef.current) {
+        await wakeLockRef.current.release();
+        wakeLockRef.current = null;
+        setWakeLockActive(false);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const androidKiosk = (window as unknown as { AndroidKiosk?: { exitKiosk?: () => void } }).AndroidKiosk;
+      if (typeof androidKiosk?.exitKiosk === 'function') {
+        androidKiosk.exitKiosk();
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const isStandaloneApp =
+    typeof window !== 'undefined' &&
+    (Boolean((window.navigator as { standalone?: boolean }).standalone) ||
+      Boolean(window.matchMedia?.('(display-mode: fullscreen)').matches) ||
+      Boolean(window.matchMedia?.('(display-mode: standalone)').matches) ||
+      Boolean((window as unknown as { AndroidKiosk?: { isNativeApp?: () => boolean } }).AndroidKiosk?.isNativeApp?.()));
+  const isEffectiveFullscreen = isFullscreen || isStandaloneApp;
+
+  useEffect(() => {
+    const onFs = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (active) {
+        setFullscreenBlocked(false);
+        const navAny = navigator as unknown as {
+          keyboard?: { lock?: (keys?: string[]) => Promise<void> };
+        };
+        void navAny.keyboard?.lock?.(['Escape', 'F11']).catch(() => {});
+      }
+    };
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  useEffect(() => {
+    const onBeforePrint = () => setIsPrintingActive(true);
+    const onAfterPrint = () => {
+      setIsPrintingActive(false);
+      if (config.kioskLocked && appAuth.authenticated) {
+        void enterKioskScreenLock();
+      }
+    };
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+    };
+  }, [appAuth.authenticated, config.kioskLocked, enterKioskScreenLock]);
+
+  // Fixed Kiosk Screen Guards: trap browser Back navigation, right-click, tab close, and escape keys while kioskLocked is active
+  useEffect(() => {
+    if (!appAuth.authenticated || !config.kioskLocked) return;
+
+    window.history.pushState({ kiosk: true }, '', window.location.href);
+    window.history.pushState({ kiosk: true }, '', window.location.href);
+    const onPopState = (e: PopStateEvent) => {
+      e.preventDefault();
+      window.history.pushState({ kiosk: true }, '', window.location.href);
+      window.history.pushState({ kiosk: true }, '', window.location.href);
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT';
+
+      const key = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      const isBlockedShortcut =
+        e.key === 'F11' ||
+        e.key === 'F12' ||
+        e.key === 'F5' ||
+        (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) ||
+        (mod && (key === 'w' || key === 'r' || key === 'l' || key === 't' || key === 'q')) ||
+        (mod && e.shiftKey && (key === 'i' || key === 'j' || key === 'c')) ||
+        (!inInput && e.key === 'Escape');
+
+      if (isBlockedShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (e.key === 'Escape' || key === 'escape') {
+          void enterKioskScreenLock();
+        }
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('contextmenu', onContextMenu);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [appAuth.authenticated, config.kioskLocked]);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+        setFullscreenBlocked(false);
+      } else if (!config.kioskLocked) {
+        await document.exitFullscreen();
+      }
+    } catch {
+      setFullscreenBlocked(true);
+    }
+  }, [config.kioskLocked]);
+
+  const toggleWakeLock = useCallback(async () => {
+    try {
+      if (wakeLockRef.current) {
+        await wakeLockRef.current.release();
+        wakeLockRef.current = null;
+        setWakeLockActive(false);
+        return;
+      }
+      if ('wakeLock' in navigator) {
+        wakeLockRef.current = await navigator.wakeLock.request('screen');
+        setWakeLockActive(true);
+        wakeLockRef.current.addEventListener('release', () => {
+          setWakeLockActive(false);
+        });
+      }
+    } catch {
+      setWakeLockActive(false);
+    }
+  }, []);
+
+  const handleEnterKioskMode = useCallback(async () => {
+    await enterKioskScreenLock();
+    try {
+      const res = await fetch('/api/admin/kiosk-mode', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ClickMadi',
+        },
+        body: JSON.stringify({ action: 'enter' }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { config?: PublicKioskConfig };
+        if (data.config) setConfig(data.config);
+      }
+    } catch {
+      // keep local fullscreen lock
+    }
+    setConfig((prev) => ({ ...prev, kioskLocked: true }));
+  }, [enterKioskScreenLock]);
+
+  const triggerPrintImage = useCallback((url: string, copies = 1) => {
+    setPrintCopies(Math.max(1, Math.min(6, copies)));
+    setPrintImageSrc(url);
+    setIsPrintingActive(true);
+    setTimeout(() => {
+      window.print();
+      setTimeout(() => setIsPrintingActive(false), 600);
+    }, 180);
+  }, []);
+
+  const resetAll = useCallback(() => {
+    initializingRef.current = false;
+    clearStoredFlow();
+    setInitializingFormat(null);
+    setInitializingQty(null);
+    setFlow({
+      screen: 'ATTRACT',
+      format: null,
+      sessionStatus: null,
+      retakeUsed: false,
+      privateMode: config.privateMode,
+    });
+    setActiveSession(null);
+    setCapturedPoses([]);
+    setPhotoEdits(DEFAULT_PHOTO_EDITS);
+    setComposingPreview(false);
+    setPreviewDataUrl(null);
+    setPreviewError(null);
+    setPrintCopies(1);
+    setPaymentQrDataUrl('');
+    setPaymentQrImageUrl(undefined);
+    setPaymentLinkUrl(null);
+    setPaymentExpiresAtMs(null);
+    setPaymentExpired(false);
+    setCheckingPayment(false);
+    setPaymentError(null);
+    setGalleryQrDataUrl('');
+    setGalleryUrl('');
+    setPoseIndex(0);
+    setCameraStatus('idle');
+  }, [config.privateMode]);
+
+  const sendTelemetry = useCallback(
+    (
+      liveFrameDataUrl?: string | null,
+      camStatus?: 'live' | 'simulated' | 'idle' | 'error',
+      camError?: string | null
+    ) => {
+      if (!appAuth.authenticated) return;
+      const f = flowRef.current;
+      const activePoseTotal =
+        f.screen === 'CAPTURE' ? (f.format === 'newspaper' ? 1 : config.poseCount) : 0;
+      const pendingAmountInr =
+        f.screen === 'PAYMENT'
+          ? getSessionPriceAndSheets(
+              f.format || 'strips',
+              quantity,
+              config.prices,
+              f.privateMode
+            ).priceInr
+          : null;
+
+      fetch('/api/kiosk/telemetry', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ClickMadi',
+        },
+        body: JSON.stringify({
+          screen: config.outOfService ? 'OUT_OF_SERVICE' : f.screen,
+          activeSessionId: activeSessionRef.current?.id || null,
+          pendingAmountInr,
+          format: f.format,
+          quantity: f.format === 'strips' ? quantity : f.format === 'newspaper' ? 1 : null,
+          style: f.format === 'newspaper' ? 'sepia' : f.format ? style : null,
+          poseIndex,
+          poseTotal: activePoseTotal,
+          cameraStatus: camStatus || cameraStatus,
+          cameraError: camError !== undefined ? camError : undefined,
+          cameraMonitorActive: Boolean(config.remoteWatchCamera),
+          retakeUsed: f.retakeUsed,
+          liveFrameDataUrl: liveFrameDataUrl !== undefined ? liveFrameDataUrl : undefined,
+        }),
+      })
+        .then(async (res) => {
+          if (res.status === 401) {
+            setAppAuth((prev) => ({ ...prev, authenticated: false }));
+            return;
+          }
+          if (res.ok) {
+            const payload = (await res.json().catch(() => null)) as {
+              config?: PublicKioskConfig;
+            } | null;
+            if (payload?.config) {
+              setConfig((prev) => {
+                const next = payload.config!;
+                if (
+                  prev.outOfService === next.outOfService &&
+                  prev.remoteWatchCamera === next.remoteWatchCamera &&
+                  prev.privateMode === next.privateMode &&
+                  prev.announcement === next.announcement &&
+                  prev.simulatedCamera === next.simulatedCamera &&
+                  prev.cameraFacing === next.cameraFacing &&
+                  prev.mirrorPreview === next.mirrorPreview &&
+                  prev.soundEnabled === next.soundEnabled &&
+                  prev.autoPrintDialog === next.autoPrintDialog &&
+                  prev.printerProfile === next.printerProfile &&
+                  prev.selphyPrinterIp === next.selphyPrinterIp &&
+                  prev.studioFillLight === next.studioFillLight &&
+                  prev.stripTheme === next.stripTheme &&
+                  prev.newspaperSubheadline === next.newspaperSubheadline &&
+                  prev.outOfServiceMessage === next.outOfServiceMessage &&
+                  prev.kioskLocked === next.kioskLocked
+                ) {
+                  return prev;
+                }
+                setSoundEnabled(next.soundEnabled);
+                return next;
+              });
+            }
+          }
+        })
+        .catch(() => {});
+    },
+    [
+      appAuth.authenticated,
+      cameraStatus,
+      config.outOfService,
+      config.poseCount,
+      config.prices,
+      config.remoteWatchCamera,
+      poseIndex,
+      quantity,
+      style,
+    ]
+  );
+
+  // Send telemetry immediately on state changes + 6s heartbeat
+  useEffect(() => {
+    if (!appAuth.authenticated) return;
+    sendTelemetry(
+      flow.screen === 'ATTRACT' && !config.remoteWatchCamera ? null : undefined
+    );
+    const heartbeat = setInterval(() => sendTelemetry(), 6000);
+    return () => clearInterval(heartbeat);
+  }, [
+    appAuth.authenticated,
+    flow.screen,
+    flow.format,
+    flow.retakeUsed,
+    poseIndex,
+    config.outOfService,
+    config.remoteWatchCamera,
+    sendTelemetry,
+  ]);
+
+  // Standby Live Camera Monitor when operator toggles Watch Live Camera ON remotely
+  useEffect(() => {
+    const active =
+      appAuth.authenticated &&
+      Boolean(config.remoteWatchCamera) &&
+      flow.screen !== 'CAPTURE' &&
+      flow.screen !== 'PREVIEW';
+    if (!active) return;
+
+    let cancelled = false;
+    let stream: MediaStream | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let hiddenVideo: HTMLVideoElement | null = null;
+
+    const sendTelemetryRef = sendTelemetry;
+
+    if (config.simulatedCamera || !navigator.mediaDevices?.getUserMedia) {
+      const reason = !navigator.mediaDevices?.getUserMedia
+        ? 'Live camera requires HTTPS or localhost on booth'
+        : null;
+      const emitSim = () => {
+        if (cancelled) return;
+        const c = document.createElement('canvas');
+        c.width = 320;
+        c.height = 240;
+        const ctx = c.getContext('2d');
+        if (!ctx) return;
+        ctx.fillStyle = '#181614';
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.35)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(c.width / 2, c.height * 0.42, 46, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = '#F5F2EB';
+        ctx.font = '600 13px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('STANDBY TEST CAMERA', c.width / 2, c.height - 32);
+        ctx.fillStyle = '#9D9587';
+        ctx.font = '500 11px "JetBrains Mono", monospace';
+        ctx.fillText(new Date().toLocaleTimeString(), c.width / 2, c.height - 14);
+        sendTelemetryRef(c.toDataURL('image/jpeg', 0.55), 'simulated', reason);
+      };
+      emitSim();
+      timer = setInterval(emitSim, 1200);
+      return () => {
+        cancelled = true;
+        if (timer) clearInterval(timer);
+      };
+    }
+
+    const startMonitor = async () => {
+      try {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: config.cameraFacing },
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+            },
+            audio: false,
+          });
+        } catch (err) {
+          const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+          if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+            throw err;
+          }
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
+
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        const video = document.createElement('video');
+        hiddenVideo = video;
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.setAttribute('playsinline', '');
+        video.style.cssText =
+          'position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none;';
+        document.body.appendChild(video);
+        video.srcObject = stream;
+
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearInterval(poller);
+            clearTimeout(timeout);
+            video.removeEventListener('loadeddata', onReady);
+            video.removeEventListener('loadedmetadata', onReady);
+            resolve();
+          };
+          const onReady = () => {
+            if (video.videoWidth > 0) finish();
+          };
+          const poller = setInterval(() => {
+            if (video.videoWidth > 0 && video.readyState >= 2) finish();
+          }, 80);
+          const timeout = setTimeout(finish, 3500);
+          video.addEventListener('loadeddata', onReady);
+          video.addEventListener('loadedmetadata', onReady);
+          void video.play().catch(() => {});
+        });
+
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          video.remove();
+          return;
+        }
+
+        const emitFrame = () => {
+          if (cancelled || video.videoWidth <= 0) return;
+          const thumb = document.createElement('canvas');
+          thumb.width = 320;
+          thumb.height = 240;
+          const ctx = thumb.getContext('2d');
+          if (!ctx) return;
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const targetRatio = thumb.width / thumb.height;
+          const videoRatio = vw / vh;
+          let sx = 0;
+          let sy = 0;
+          let sw = vw;
+          let sh = vh;
+          if (videoRatio > targetRatio) {
+            sw = vh * targetRatio;
+            sx = (vw - sw) / 2;
+          } else {
+            sh = vw / targetRatio;
+            sy = (vh - sh) / 2;
+          }
+          ctx.save();
+          if (config.mirrorPreview && config.cameraFacing === 'user') {
+            ctx.translate(thumb.width, 0);
+            ctx.scale(-1, 1);
+          }
+          ctx.drawImage(video, sx, sy, sw, sh, 0, 0, thumb.width, thumb.height);
+          ctx.restore();
+          sendTelemetryRef(thumb.toDataURL('image/jpeg', 0.55), 'live', null);
+        };
+
+        emitFrame();
+        timer = setInterval(emitFrame, 1000);
+      } catch (err) {
+        if (!cancelled) {
+          const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+          const msg =
+            name === 'NotAllowedError' || name === 'PermissionDeniedError'
+              ? 'Camera permission is blocked on the booth browser. Allow camera on the booth or switch to Test Cam.'
+              : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+                ? 'No physical camera found on booth device. Switch to Test Cam to test remotely.'
+                : name === 'NotReadableError' || name === 'TrackStartError'
+                  ? 'Booth camera is busy in another app or tab.'
+                  : 'Booth camera could not start for standby preview.';
+          sendTelemetryRef(null, 'error', msg);
+        }
+      }
+    };
+
+    void startMonitor();
+
+    return () => {
+      cancelled = true;
+      if (timer) clearInterval(timer);
+      if (hiddenVideo) {
+        try {
+          hiddenVideo.srcObject = null;
+          hiddenVideo.remove();
+        } catch {
+          // ignore
+        }
+      }
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, [
+    appAuth.authenticated,
+    config.cameraFacing,
+    config.mirrorPreview,
+    config.remoteWatchCamera,
+    config.simulatedCamera,
+    flow.screen,
+    sendTelemetry,
+  ]);
+
+  const handlePrintRef = useRef<() => void>(() => {});
+  const handleRetakeRef = useRef<() => void>(() => {});
+  const handleStartCustomSessionRef = useRef<(payload?: Record<string, unknown>) => void>(() => {});
+
+  // Real-time SSE connection for remote operator commands & live config updates
+  useEffect(() => {
+    if (!appAuth.authenticated) return;
+    const es = new EventSource('/api/realtime/kiosk');
+
+    es.addEventListener('config', (evt) => {
+      try {
+        const updated = JSON.parse((evt as MessageEvent).data) as PublicKioskConfig;
+        setConfig(updated);
+        setSoundEnabled(updated.soundEnabled);
+        setFlow((prev) => ({ ...prev, privateMode: updated.privateMode }));
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('command', (evt) => {
+      try {
+        const cmd = JSON.parse((evt as MessageEvent).data) as RemoteCommand;
+        if (cmd.type === 'LOCK_BOOTH') {
+          resetAll();
+          setAppAuth((prev) => ({ ...prev, authenticated: false }));
+          return;
+        } else if (cmd.type === 'RESET_TO_ATTRACT') {
+          resetAll();
+        } else if (cmd.type === 'START_FREE_SESSION') {
+          setFlow({
+            screen: 'FORMAT',
+            format: null,
+            sessionStatus: null,
+            retakeUsed: false,
+            privateMode: true,
+          });
+        } else if (cmd.type === 'START_CUSTOM_SESSION') {
+          handleStartCustomSessionRef.current(cmd.payload);
+        } else if (cmd.type === 'TRIGGER_SNAP') {
+          if (flowRef.current.screen === 'CAPTURE') {
+            setSnapTriggerSeq((n) => n + 1);
+          }
+        } else if (cmd.type === 'CONFIRM_PAYMENT') {
+          const targetSid =
+            typeof cmd.payload?.sessionId === 'string' ? cmd.payload.sessionId : '';
+          if (!targetSid || targetSid === activeSessionRef.current?.id) {
+            setPaymentExpired(false);
+            setFlow((prev) =>
+              prev.screen === 'PAYMENT' ? transitionFlow(prev, { type: 'PAYMENT_CONFIRMED' }) : prev
+            );
+          }
+        } else if (cmd.type === 'TRIGGER_RETAKE') {
+          if (flowRef.current.screen === 'PREVIEW' && !flowRef.current.retakeUsed) {
+            handleRetakeRef.current();
+          }
+        } else if (cmd.type === 'FORCE_PRINT') {
+          if (flowRef.current.screen === 'PREVIEW' && previewDataUrlRef.current) {
+            handlePrintRef.current();
+          }
+        } else if (cmd.type === 'REPRINT_SESSION') {
+          const tok =
+            typeof cmd.payload?.galleryToken === 'string' ? cmd.payload.galleryToken : '';
+          if (/^[a-f0-9]+$/i.test(tok)) {
+            triggerPrintImage(`/api/gallery/${tok}/image`);
+          }
+        } else if (cmd.type === 'SET_ANNOUNCEMENT') {
+          const text = typeof cmd.payload?.announcement === 'string' ? cmd.payload.announcement : '';
+          setConfig((prev) => ({ ...prev, announcement: text }));
+        } else if (cmd.type === 'ENTER_KIOSK') {
+          setConfig((prev) => ({ ...prev, kioskLocked: true }));
+          setFullscreenBlocked(false);
+          void enterKioskScreenLock();
+        } else if (cmd.type === 'EXIT_KIOSK') {
+          setConfig((prev) => ({ ...prev, kioskLocked: false }));
+          void exitKioskScreenLock();
+        } else if (cmd.type === 'TOGGLE_CAMERA_MONITOR') {
+          setConfig((prev) => ({
+            ...prev,
+            remoteWatchCamera:
+              typeof cmd.payload?.enabled === 'boolean'
+                ? cmd.payload.enabled
+                : !prev.remoteWatchCamera,
+          }));
+        } else if (cmd.type === 'RELOAD_CONFIG') {
+          fetch('/api/config')
+            .then((r) => {
+              if (r.status === 401) {
+                setAppAuth((prev) => ({ ...prev, authenticated: false }));
+                return null;
+              }
+              return r.ok ? r.json() : null;
+            })
+            .then((d: PublicKioskConfig | null) => d && setConfig(d))
+            .catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    es.onerror = () => {
+      void checkAuthStatus();
+    };
+
+    return () => es.close();
+  }, [
+    appAuth.authenticated,
+    checkAuthStatus,
+    enterKioskScreenLock,
+    exitKioskScreenLock,
+    resetAll,
+    triggerPrintImage,
+  ]);
+
+  // Idle timer (paused while generating a Razorpay session so latency never drops selection)
+  useEffect(() => {
+    if (
+      operatorOpen ||
+      config.outOfService ||
+      initializingFormat ||
+      initializingQty ||
+      (flow.screen !== 'FORMAT' && flow.screen !== 'QUANTITY')
+    ) {
+      return;
+    }
+    setIdleCountdown(config.idleSeconds);
+    const interval = setInterval(() => {
+      setIdleCountdown((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          resetAll();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [
+    flow.screen,
+    config.idleSeconds,
+    config.outOfService,
+    initializingFormat,
+    initializingQty,
+    operatorOpen,
+    resetAll,
+  ]);
+
+  const checkActivePaymentStatus = useCallback(async (manual = false) => {
+    const s = activeSessionRef.current;
+    if (!s || flowRef.current.screen !== 'PAYMENT') return;
+    if (manual) setCheckingPayment(true);
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}/payment-status`);
+      if (res.ok) {
+        const data = (await res.json()) as { paid?: boolean; expired?: boolean };
+        if (data.paid) {
+          setPaymentExpired(false);
+          setFlow((prev) =>
+            prev.screen === 'PAYMENT' ? transitionFlow(prev, { type: 'PAYMENT_CONFIRMED' }) : prev
+          );
+        } else if (data.expired) {
+          setPaymentExpired(true);
+        }
+      }
+    } catch {
+      // ignore transient network check error
+    } finally {
+      if (manual) setCheckingPayment(false);
+    }
+  }, []);
+
+  // Payment countdown + server polling + immediate focus/visibility re-check
+  useEffect(() => {
+    if (flow.screen !== 'PAYMENT' || operatorOpen) return;
+    const deadlineMs = paymentExpiresAtMs ?? Date.now() + config.paymentTimeoutSeconds * 1000;
+
+    const syncCountdown = () => {
+      const remaining = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+      setPaymentCountdown(remaining);
+      if (remaining === 0) {
+        setPaymentExpired(true);
+      }
+    };
+
+    syncCountdown();
+    void checkActivePaymentStatus(false);
+
+    const countdownTimer = setInterval(syncCountdown, 1000);
+    const pollTimer = setInterval(() => {
+      void checkActivePaymentStatus(false);
+    }, 2000);
+
+    const onReturnCheck = () => {
+      if (document.visibilityState === 'visible') {
+        syncCountdown();
+        void checkActivePaymentStatus(false);
+      }
+    };
+
+    window.addEventListener('focus', onReturnCheck);
+    document.addEventListener('visibilitychange', onReturnCheck);
+
+    return () => {
+      clearInterval(countdownTimer);
+      clearInterval(pollTimer);
+      window.removeEventListener('focus', onReturnCheck);
+      document.removeEventListener('visibilitychange', onReturnCheck);
+    };
+  }, [
+    flow.screen,
+    config.paymentTimeoutSeconds,
+    paymentExpiresAtMs,
+    operatorOpen,
+    checkActivePaymentStatus,
+  ]);
+
+  // Keep user on expired screen for 60s before returning to Attract so they can tap Check or Retry
+  useEffect(() => {
+    if (flow.screen !== 'PAYMENT' || !paymentExpired || operatorOpen) return;
+    const graceReset = setTimeout(() => {
+      resetAll();
+    }, 60000);
+    return () => clearTimeout(graceReset);
+  }, [flow.screen, paymentExpired, operatorOpen, resetAll]);
+
+  useEffect(() => {
+    if (flow.screen !== 'THANKS' || operatorOpen) return;
+    setThanksCountdown(config.thanksSeconds);
+    const interval = setInterval(() => {
+      setThanksCountdown((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          resetAll();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [flow.screen, config.thanksSeconds, operatorOpen, resetAll]);
+
+  const createBackendSessionAndPayment = useCallback(
+    async (format: PrintFormat, qty: StripQuantity, selectedStyle: PhotoStyle, freeOverride = false) => {
+      setPaymentError(null);
+      setPaymentQrDataUrl('');
+      setPaymentQrImageUrl(undefined);
+      setPaymentLinkUrl(null);
+      setPaymentExpired(false);
+      setPaymentExpiresAtMs(Date.now() + config.paymentTimeoutSeconds * 1000);
+
+      try {
+        const res = await fetch('/api/sessions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ClickMadi',
+          },
+          body: JSON.stringify({
+            format,
+            quantity: format === 'newspaper' ? 1 : qty,
+            style: format === 'newspaper' ? 'sepia' : selectedStyle,
+            forceFree: freeOverride,
+          }),
+        });
+        if (res.status === 401) {
+          setAppAuth((prev) => ({ ...prev, authenticated: false }));
+          return null;
+        }
+        if (!res.ok) return null;
+        const session = (await res.json()) as KioskSession;
+        setActiveSession(session);
+        const url = `${window.location.origin}/g/${session.galleryToken}`;
+        setGalleryUrl(url);
+
+        if (!config.privateMode && !freeOverride && session.priceInr > 0) {
+          const payRes = await fetch(`/api/sessions/${session.id}/payment`, {
+            method: 'POST',
+            headers: { 'X-Requested-With': 'ClickMadi' },
+          });
+          const payData = (await payRes.json()) as {
+            payment?: PaymentRecord;
+            alreadyPaid?: boolean;
+            error?: string;
+          };
+          if (!payRes.ok || (!payData.payment && !payData.alreadyPaid)) {
+            setPaymentError(payData.error || 'Could not initialize payment QR');
+          } else if (payData.payment) {
+            if (payData.payment.expiresAt) {
+              setPaymentExpiresAtMs(new Date(payData.payment.expiresAt).getTime());
+            }
+            if (payData.payment.qrImageUrl) {
+              setPaymentQrImageUrl(payData.payment.qrImageUrl);
+            }
+            if (payData.payment.qrPayload) {
+              if (/^https?:\/\//i.test(payData.payment.qrPayload)) {
+                setPaymentLinkUrl(payData.payment.qrPayload);
+              }
+              const qr = await QRCode.toDataURL(payData.payment.qrPayload, {
+                margin: 2,
+                width: 360,
+              });
+              setPaymentQrDataUrl(qr);
+            }
+          }
+        }
+        return session;
+      } catch {
+        return null;
+      }
+    },
+    [config.paymentTimeoutSeconds, config.privateMode]
+  );
+
+  const handleStartCustomSession = useCallback(
+    async (payload?: Record<string, unknown>) => {
+      const fmt: PrintFormat = payload?.format === 'newspaper' ? 'newspaper' : 'strips';
+      const qty: StripQuantity =
+        fmt === 'newspaper'
+          ? 6
+          : payload?.quantity === 12 || payload?.quantity === 18
+            ? payload.quantity
+            : 6;
+      const sty: PhotoStyle =
+        fmt === 'newspaper'
+          ? 'sepia'
+          : payload?.style === 'bw'
+            ? 'bw'
+            : 'colour';
+      const isFree = payload?.free !== false;
+
+      setOperatorOpen(false);
+      setQuantity(qty);
+      setStyle(sty);
+      setPoseIndex(0);
+      setPreviewDataUrl(null);
+      setPreviewError(null);
+
+      await createBackendSessionAndPayment(fmt, qty, sty, isFree);
+      setFlow({
+        screen: isFree || config.privateMode ? 'CAPTURE' : 'PAYMENT',
+        format: fmt,
+        sessionStatus: isFree || config.privateMode ? 'paid' : 'awaiting_payment',
+        retakeUsed: false,
+        privateMode: isFree || config.privateMode,
+      });
+    },
+    [config.privateMode, createBackendSessionAndPayment]
+  );
+
+  useEffect(() => {
+    handleStartCustomSessionRef.current = (payload) => {
+      void handleStartCustomSession(payload);
+    };
+  }, [handleStartCustomSession]);
+
+  const handleStart = () => {
+    playTapSound(soundEnabled);
+    setFlow((prev) =>
+      transitionFlow({ ...prev, privateMode: config.privateMode }, { type: 'START' })
+    );
+  };
+
+  const handleSelectFormat = async (format: PrintFormat) => {
+    if (initializingRef.current) return;
+    playTapSound(soundEnabled);
+    if (format === 'newspaper') {
+      initializingRef.current = true;
+      setInitializingFormat('newspaper');
+      setStyle('sepia');
+      try {
+        await createBackendSessionAndPayment('newspaper', 6, 'sepia', flow.privateMode);
+        setFlow((prev) =>
+          prev.screen === 'FORMAT' ? transitionFlow(prev, { type: 'SELECT_FORMAT', format }) : prev
+        );
+      } finally {
+        initializingRef.current = false;
+        setInitializingFormat(null);
+      }
+      return;
+    }
+    setFlow((prev) => transitionFlow(prev, { type: 'SELECT_FORMAT', format }));
+  };
+
+  const handleSelectQuantity = async (qty: StripQuantity) => {
+    if (initializingRef.current) return;
+    initializingRef.current = true;
+    setInitializingQty(qty);
+    playTapSound(soundEnabled);
+    setQuantity(qty);
+    setStyle('colour');
+    try {
+      await createBackendSessionAndPayment('strips', qty, 'colour', flow.privateMode);
+      setFlow((prev) =>
+        prev.screen === 'QUANTITY' ? transitionFlow(prev, { type: 'SELECT_QUANTITY' }) : prev
+      );
+    } finally {
+      initializingRef.current = false;
+      setInitializingQty(null);
+    }
+  };
+
+  const handleRetryPayment = async () => {
+    if (initializingRef.current) return;
+    initializingRef.current = true;
+    playTapSound(soundEnabled);
+    try {
+      await createBackendSessionAndPayment(
+        flow.format || 'strips',
+        quantity,
+        flow.format === 'newspaper' ? 'sepia' : style,
+        flow.privateMode
+      );
+    } finally {
+      initializingRef.current = false;
+    }
+  };
+
+  const handleConfirmPayment = async () => {
+    playTapSound(soundEnabled);
+    if (activeSession) {
+      await fetch(`/api/sessions/${activeSession.id}/confirm-payment`, {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'ClickMadi' },
+      }).catch(() => {});
+    }
+    setPaymentExpired(false);
+    setFlow((prev) => transitionFlow(prev, { type: 'PAYMENT_CONFIRMED' }));
+  };
+
+  const handleCaptureComplete = useCallback(
+    (poses: string[]) => {
+      const format = flow.format || 'strips';
+      const initialFilter =
+        format === 'newspaper' ? 'sepia' : style === 'bw' ? 'bw' : 'original';
+
+      setCapturedPoses(poses);
+      setPhotoEdits({ ...DEFAULT_PHOTO_EDITS, filter: initialFilter });
+      setPreviewDataUrl(null);
+      setPreviewError(null);
+      setCameraStatus('idle');
+      setFlow((prev) => transitionFlow(prev, { type: 'CAPTURE_COMPLETE' }));
+    },
+    [flow.format, style]
+  );
+
+  // Compose & re-compose live preview whenever captured poses or editor adjustments change
+  useEffect(() => {
+    if (flow.screen !== 'PREVIEW' || capturedPoses.length === 0) return;
+
+    let cancelled = false;
+    const isInitial = !previewDataUrlRef.current;
+    setComposingPreview(true);
+    setPreviewError(null);
+
+    const timer = setTimeout(() => {
+      const format = flow.format || 'strips';
+      const targetUrl =
+        galleryUrl || `${window.location.origin}/g/${activeSession?.galleryToken || 'preview'}`;
+
+      composePrintDataUrl({
+        format,
+        style: format === 'newspaper' ? 'sepia' : style,
+        poses: capturedPoses,
+        edits: photoEdits,
+        brandName: config.brandName,
+        brandFooter: config.brandFooter,
+        stripTheme: config.stripTheme,
+        newspaperMasthead: config.newspaperMasthead,
+        newspaperHeadline: config.newspaperHeadline,
+        newspaperSubheadline: config.newspaperSubheadline,
+        newspaperSize: config.newspaperSize,
+        galleryUrl: targetUrl,
+      })
+        .then(async (composed) => {
+          if (cancelled) return;
+          setPreviewDataUrl(composed);
+          setPrintImageSrc(composed);
+          setComposingPreview(false);
+          const thumb = await compressPreviewForTelemetry(composed);
+          if (!cancelled) {
+            sendTelemetry(thumb ?? undefined, 'idle');
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setComposingPreview(false);
+          setPreviewError('Could not render print preview. Tap Retake Once or Reset.');
+          sendTelemetry(undefined, 'error');
+        });
+    }, isInitial ? 0 : 120);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    flow.screen,
+    flow.format,
+    capturedPoses,
+    photoEdits,
+    style,
+    galleryUrl,
+    activeSession?.galleryToken,
+    config.brandName,
+    config.brandFooter,
+    config.stripTheme,
+    config.newspaperMasthead,
+    config.newspaperHeadline,
+    config.newspaperSubheadline,
+    config.newspaperSize,
+    sendTelemetry,
+  ]);
+
+  const handleRetake = useCallback(async () => {
+    playTapSound(soundEnabled);
+    if (activeSession) {
+      await fetch(`/api/sessions/${activeSession.id}/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ClickMadi',
+        },
+        body: JSON.stringify({
+          type: 'retake_triggered',
+          status: 'capturing',
+          retakeUsed: true,
+        }),
+      }).catch(() => {});
+    }
+    setCapturedPoses([]);
+    setPhotoEdits(DEFAULT_PHOTO_EDITS);
+    setComposingPreview(false);
+    setPreviewDataUrl(null);
+    setPreviewError(null);
+    setPoseIndex(0);
+    setFlow((prev) => transitionFlow(prev, { type: 'RETAKE' }));
+  }, [activeSession, soundEnabled]);
+
+  const handlePrint = useCallback(async () => {
+    playTapSound(soundEnabled);
+    setFlow((prev) => transitionFlow(prev, { type: 'PRINT_SUCCESS' }));
+    playSuccessChime(soundEnabled);
+    const activePreview = previewDataUrl || printImageSrc || capturedPoses[0];
+    if (!activePreview) return;
+
+    const computed = getSessionPriceAndSheets(
+      flow.format || 'strips',
+      quantity,
+      config.prices,
+      flow.privateMode
+    );
+    const copiesToPrint = computed.sheetsCount;
+
+    let sessionToUpload = activeSession;
+    if (!sessionToUpload) {
+      sessionToUpload = await createBackendSessionAndPayment(
+        flow.format || 'strips',
+        quantity,
+        style,
+        true
+      );
+    }
+
+    let finalUrl = galleryUrl;
+    if (sessionToUpload) {
+      try {
+        const res = await fetch(`/api/sessions/${sessionToUpload.id}/final`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ClickMadi',
+          },
+          body: JSON.stringify({ dataUrl: previewDataUrl }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { mediaRemaining: number };
+          finalUrl = `${window.location.origin}/g/${sessionToUpload.galleryToken}`;
+          setGalleryUrl(finalUrl);
+          setConfig((prev) => ({ ...prev, mediaRemaining: data.mediaRemaining }));
+        }
+      } catch {
+        // continue gracefully
+      }
+    }
+
+    if (finalUrl) {
+      const qr = await QRCode.toDataURL(finalUrl, { margin: 1, width: 320 });
+      setGalleryQrDataUrl(qr);
+    }
+
+    if (
+      config.printerProfile === 'canon_selphy_cp1500' &&
+      config.selphyPrinterIp &&
+      config.selphyPrinterIp.trim().length > 0
+    ) {
+      try {
+        void fetch('/api/print/selphy', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'ClickMadi',
+          },
+          body: JSON.stringify({
+            dataUrl: previewDataUrl,
+            copies: copiesToPrint,
+            sessionId: sessionToUpload?.id,
+          }),
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }, [
+    activeSession,
+    config.prices,
+    config.printerProfile,
+    config.selphyPrinterIp,
+    createBackendSessionAndPayment,
+    flow.format,
+    flow.privateMode,
+    galleryUrl,
+    previewDataUrl,
+    quantity,
+    soundEnabled,
+    style,
+  ]);
+
+  useEffect(() => {
+    handlePrintRef.current = handlePrint;
+  }, [handlePrint]);
+  useEffect(() => {
+    handleRetakeRef.current = handleRetake;
+  }, [handleRetake]);
+
+  const handleBack = () => {
+    if (initializingRef.current) return;
+    playTapSound(soundEnabled);
+    if (flow.screen === 'PAYMENT' && activeSession) {
+      fetch(`/api/sessions/${activeSession.id}/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'ClickMadi',
+        },
+        body: JSON.stringify({ type: 'payment_cancelled', status: 'cancelled' }),
+      }).catch(() => {});
+      clearStoredFlow();
+      setActiveSession(null);
+      setPaymentLinkUrl(null);
+      setPaymentExpiresAtMs(null);
+      setPaymentExpired(false);
+    }
+    setFlow((prev) => transitionFlow(prev, { type: 'BACK' }));
+  };
+
+  const handleLockBooth = useCallback(async () => {
+    setOperatorOpen(false);
+    await fetch('/api/app/logout', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'ClickMadi' },
+    }).catch(() => {});
+    resetAll();
+    setAppAuth((prev) => ({ ...prev, authenticated: false }));
+  }, [resetAll]);
+
+  const { priceInr, sheetsCount } = useMemo(() => {
+    return getSessionPriceAndSheets(
+      flow.format || 'strips',
+      quantity,
+      config.prices,
+      flow.privateMode
+    );
+  }, [flow.format, flow.privateMode, quantity, config.prices]);
+
+  const stepLabel = useMemo(() => {
+    if (config.outOfService) return 'Paused';
+    switch (flow.screen) {
+      case 'FORMAT':
+        return 'Step 1 · Choose Format';
+      case 'QUANTITY':
+        return 'Step 2 · Quantity';
+      case 'PAYMENT':
+        return 'Step 3 · Payment';
+      case 'CAPTURE':
+        return 'Camera Live';
+      case 'PREVIEW':
+        return 'Review Print';
+      case 'PRINTING':
+        return 'Saving Print';
+      case 'THANKS':
+        return 'Complete';
+      default:
+        return '';
+    }
+  }, [config.outOfService, flow.screen]);
+
+  const progressPercent = useMemo(() => {
+    switch (flow.screen) {
+      case 'FORMAT':
+        return 20;
+      case 'QUANTITY':
+        return 42;
+      case 'PAYMENT':
+        return 62;
+      case 'CAPTURE':
+        return 78;
+      case 'PREVIEW':
+        return 88;
+      case 'PRINTING':
+        return 95;
+      case 'THANKS':
+        return 100;
+      default:
+        return 0;
+    }
+  }, [flow.screen]);
+
+  const activePoseCount = flow.format === 'newspaper' ? 1 : config.poseCount;
+
+  if (!appAuth.checked) {
+    return (
+      <div className="h-[100dvh] w-screen studio-canvas text-[#A89F91] flex items-center justify-center text-lg">
+        Checking private booth session...
+      </div>
+    );
+  }
+
+  if (!appAuth.authenticated) {
+    return (
+      <AppLoginScreen
+        brandName={appAuth.brandName}
+        needsSetup={appAuth.needsSetup}
+        envManaged={appAuth.envManaged}
+        onAuthenticated={() =>
+          setAppAuth((prev) => ({ ...prev, authenticated: true, needsSetup: false }))
+        }
+        onOpenRemoteAdmin={onOpenRemoteAdmin}
+      />
+    );
+  }
+
+  return (
+    <>
+      <div
+        onPointerDownCapture={() => {
+          if (config.kioskLocked && document.fullscreenEnabled && !document.fullscreenElement) {
+            void enterKioskScreenLock();
+          }
+        }}
+        onClickCapture={() => {
+          if (config.kioskLocked && document.fullscreenEnabled && !document.fullscreenElement) {
+            void enterKioskScreenLock();
+          }
+        }}
+        className="no-print fixed inset-0 h-[100dvh] w-screen overflow-hidden z-40 studio-canvas text-[#F5F2EB]"
+      >
+        {/* Subtle progress rail along the top edge during active sessions */}
+        {progressPercent > 0 && !config.outOfService && (
+          <div className="h-[3px] w-full bg-[#24201A] shrink-0">
+            <div
+              className="h-full bg-amber-400 transition-all duration-300 ease-out"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
+        )}
+
+        <header className="flex items-center justify-between gap-6 px-6 sm:px-10 py-3.5 border-b border-[#25211B]/80 shrink-0">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="font-display text-xl sm:text-2xl font-bold tracking-tight text-[#F5F2EB] whitespace-nowrap shrink-0">
+              {config.brandName}
+            </span>
+            {stepLabel && (
+              <>
+                <span className="text-[#4B443A]" aria-hidden="true">
+                  /
+                </span>
+                <span className="text-sm sm:text-base font-medium text-[#B8B1A3] truncate">
+                  {stepLabel}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            {(flow.screen === 'FORMAT' || flow.screen === 'QUANTITY') &&
+              !config.outOfService &&
+              idleCountdown <= 8 && (
+                <span className="font-mono text-sm sm:text-base text-amber-400 tabular-nums mr-1.5 whitespace-nowrap">
+                  Resetting in {idleCountdown}s
+                </span>
+              )}
+
+            {!config.kioskLocked && (
+              <button
+                type="button"
+                onClick={() => void handleEnterKioskMode()}
+                className="min-h-[44px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs sm:text-sm font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Maximize2 className="w-4 h-4" />
+                <span>Lock to Screen</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSoundEnabled((s) => !s)}
+              className="min-h-[44px] min-w-[44px] rounded-xl bg-[#1A1815] hover:bg-[#26221D] border border-[#2E2A24] text-[#D7D0C3] flex items-center justify-center transition-colors"
+              aria-label={soundEnabled ? 'Mute sound' : 'Enable sound'}
+              title={soundEnabled ? 'Mute sound' : 'Enable sound'}
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOperatorOpen(true)}
+              className="min-h-[44px] min-w-[44px] rounded-xl bg-[#1A1815] hover:bg-[#26221D] border border-[#2E2A24] text-[#8E8679] hover:text-[#F5F2EB] flex items-center justify-center transition-colors"
+              aria-label="Operator Console"
+              title="Operator Console"
+            >
+              <Lock className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+
+        {config.announcement && config.announcement.trim().length > 0 && !config.outOfService && (
+          <div className="mx-6 sm:mx-10 mt-3 px-4 py-2 rounded-xl bg-amber-400/12 border border-amber-400/35 text-amber-200 text-sm sm:text-base font-medium text-center shrink-0">
+            {config.announcement}
+          </div>
+        )}
+
+        <main key={config.outOfService ? 'OOS' : flow.screen} className="flex-1 min-h-0 overflow-y-auto animate-screen-enter">
+          {config.outOfService ? (
+            <OutOfServiceScreen message={config.outOfServiceMessage} />
+          ) : (
+            <>
+              {flow.screen === 'ATTRACT' && (
+                <AttractScreen config={config} onStart={handleStart} />
+              )}
+
+              {flow.screen === 'FORMAT' && (
+                <FormatScreen
+                  privateMode={flow.privateMode}
+                  prices={config.prices}
+                  newspaperSize={config.newspaperSize}
+                  poseCount={config.poseCount}
+                  initializingFormat={initializingFormat}
+                  onSelect={handleSelectFormat}
+                  onBack={handleBack}
+                />
+              )}
+
+              {flow.screen === 'QUANTITY' && (
+                <QuantityScreen
+                  privateMode={flow.privateMode}
+                  prices={config.prices}
+                  initializingQty={initializingQty}
+                  onSelect={handleSelectQuantity}
+                  onBack={handleBack}
+                />
+              )}
+
+              {flow.screen === 'PAYMENT' && (
+                <PaymentScreen
+                  priceInr={priceInr}
+                  gateway={config.paymentGateway}
+                  qrDataUrl={paymentQrDataUrl}
+                  qrImageUrl={paymentQrImageUrl}
+                  paymentLinkUrl={paymentLinkUrl}
+                  paymentError={paymentError}
+                  paymentExpired={paymentExpired}
+                  checkingPayment={checkingPayment}
+                  secondsLeft={paymentCountdown}
+                  onConfirmTestPayment={handleConfirmPayment}
+                  onCheckPayment={() => void checkActivePaymentStatus(true)}
+                  onRetryPayment={() => void handleRetryPayment()}
+                  onCancelToStart={resetAll}
+                  onBack={handleBack}
+                />
+              )}
+
+              {flow.screen === 'CAPTURE' && (
+                <CameraCapture
+                  poseCount={activePoseCount}
+                  countdownSeconds={config.countdownSeconds}
+                  mirrorPreview={config.mirrorPreview}
+                  cameraFacing={config.cameraFacing}
+                  simulatedCamera={config.simulatedCamera}
+                  soundEnabled={soundEnabled}
+                  photoStyle={flow.format === 'newspaper' ? 'sepia' : style}
+                  studioFillLight={config.studioFillLight}
+                  isRetake={flow.retakeUsed}
+                  snapTriggerSeq={snapTriggerSeq}
+                  onLiveFrame={(frame, status) => {
+                    setCameraStatus(status);
+                    sendTelemetry(
+                      frame || undefined,
+                      status,
+                      status === 'error'
+                        ? 'Camera failed or permission blocked on booth browser.'
+                        : null
+                    );
+                  }}
+                  onPoseProgress={(idx) => setPoseIndex(idx)}
+                  onComplete={handleCaptureComplete}
+                  onCancel={resetAll}
+                />
+              )}
+
+              {flow.screen === 'PREVIEW' && (
+                <PreviewScreen
+                  previewDataUrl={previewDataUrl}
+                  previewError={previewError}
+                  composing={composingPreview}
+                  retakeUsed={flow.retakeUsed}
+                  format={flow.format || 'strips'}
+                  sheetsCount={sheetsCount}
+                  edits={photoEdits}
+                  printerProfile={config.printerProfile}
+                  onChangeEdits={setPhotoEdits}
+                  onPrint={handlePrint}
+                  onRetake={handleRetake}
+                />
+              )}
+
+              {flow.screen === 'PRINTING' && (
+                <PrintingScreen
+                  sheetsCount={sheetsCount}
+                  printerProfile={config.printerProfile}
+                />
+              )}
+
+              {flow.screen === 'THANKS' && (
+                <ThanksScreen
+                  qrDataUrl={galleryQrDataUrl}
+                  galleryUrl={galleryUrl}
+                  previewDataUrl={previewDataUrl}
+                  secondsLeft={thanksCountdown}
+                  retentionHours={config.galleryRetentionHours}
+                  printerProfile={config.printerProfile}
+                  onPrintNow={() => {
+                    if (previewDataUrl) triggerPrintImage(previewDataUrl, sheetsCount);
+                  }}
+                  onDone={resetAll}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Exact Canon SELPHY CP1500 @page sizing (4x6 Postcard for Strips, 5x7/6x8 for Newspaper) */}
+      <style>{`
+        @media print {
+          @page {
+            size: ${
+              flow.format === 'newspaper'
+                ? config.newspaperSize === '6x8'
+                  ? '6in 8in'
+                  : '5in 7in'
+                : '6in 4in'
+            };
+            margin: 0;
+          }
+        }
+      `}</style>
+
+      {(printImageSrc || previewDataUrl) && (
+        <div className="hidden print-only-stack">
+          {Array.from({ length: Math.max(1, printCopies) }).map((_, copyIdx) => (
+            <img
+              key={copyIdx}
+              src={printImageSrc || previewDataUrl || ''}
+              alt={`Canon SELPHY CP1500 Print Sheet ${copyIdx + 1}`}
+              className="print-only-sheet"
+            />
+          ))}
+        </div>
+      )}
+
+      {operatorOpen && (
+        <OperatorModal
+          config={config}
+          isFullscreen={isFullscreen}
+          wakeLockActive={wakeLockActive}
+          onToggleFullscreen={toggleFullscreen}
+          onToggleWakeLock={toggleWakeLock}
+          onPrintImage={triggerPrintImage}
+          onOpenRemoteAdmin={() => {
+            setOperatorOpen(false);
+            onOpenRemoteAdmin();
+          }}
+          onEnterKiosk={() => void handleEnterKioskMode()}
+          onLockBooth={() => void handleLockBooth()}
+          onConfigUpdated={(next) => {
+            setConfig(next);
+            setSoundEnabled(next.soundEnabled);
+            setFlow((prev) => ({ ...prev, privateMode: next.privateMode }));
+          }}
+          onClose={() => setOperatorOpen(false)}
+        />
+      )}
+
+      {/* Kiosk Full-Screen Lock Shield: no local exit allowed — only Admin Portal (/admin -> Exit Kiosk) unlocks kiosk */}
+      {config.kioskLocked &&
+        !isEffectiveFullscreen &&
+        !fullscreenBlocked &&
+        !isPrintingActive &&
+        !operatorOpen &&
+        typeof document !== 'undefined' &&
+        document.fullscreenEnabled && (
+          <div
+            onClick={() => void enterKioskScreenLock()}
+            className="no-print fixed inset-0 z-[80] bg-[#141311]/98 backdrop-blur-md flex items-center justify-center p-6 cursor-pointer"
+          >
+            <div className="w-full max-w-md bg-[#1C1A17] border border-[#342F27] rounded-2xl p-6 sm:p-8 space-y-5 shadow-2xl text-center">
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center text-amber-400">
+                <ShieldCheck className="w-7 h-7" />
+              </div>
+
+              <div className="space-y-2">
+                <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
+                  Kiosk Mode Fixed to Screen
+                </h2>
+                <p className="text-sm sm:text-base text-[#B8B1A3] leading-relaxed">
+                  Kiosk lock is active. Tap below to restore full screen. Only an Admin logging into the Admin Portal can exit kiosk mode.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void enterKioskScreenLock();
+                }}
+                className="w-full min-h-[60px] px-6 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-lg font-extrabold flex items-center justify-center gap-2 transition-colors"
+              >
+                <Maximize2 className="w-5 h-5" />
+                <span>Restore Full-Screen Kiosk</span>
+              </button>
+            </div>
+          </div>
+        )}
+    </>
+  );
+}
