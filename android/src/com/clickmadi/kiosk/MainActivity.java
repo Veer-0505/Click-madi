@@ -9,13 +9,36 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.pdf.PdfDocument;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.print.PageRange;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintDocumentInfo;
+import android.print.PrintManager;
+import android.print.pdf.PrintedPdfDocument;
+import android.util.Base64;
+import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -403,7 +426,7 @@ public class MainActivity extends Activity {
         }
 
         String defaultUa = settings.getUserAgentString();
-        settings.setUserAgentString(defaultUa + " ClickMadiKioskAndroid/2.3");
+        settings.setUserAgentString(defaultUa + " ClickMadiKioskAndroid/2.4");
 
         webView.addJavascriptInterface(new KioskBridge(), "AndroidKiosk");
 
@@ -795,7 +818,341 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String getVersion() {
-            return "2.3.0";
+            return "2.4.0";
         }
+
+        @JavascriptInterface
+        public boolean hasPrintSupport() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void printImage(final String imageSource, final String jobName, final int copies, final String format) {
+            final int safeCopies = Math.max(1, Math.min(6, copies));
+            final String safeName = (jobName != null && !jobName.trim().isEmpty()) ? jobName.trim() : "ClickMadiPrint";
+            final String safeFormat = "newspaper".equalsIgnoreCase(format) ? "newspaper" : "strips";
+
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final Bitmap bitmap = loadBitmapFromSource(imageSource);
+                    if (bitmap == null) {
+                        notifyPrintResult(false, "android_print_manager", "Could not decode photo for printing.");
+                        return;
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                startNativePrintJob(bitmap, safeName, safeCopies, safeFormat);
+                                notifyPrintResult(true, "android_print_manager", "Opened Android print dialog.");
+                            } catch (Exception e) {
+                                notifyPrintResult(false, "android_print_manager", "Print dialog error: " + e.getMessage());
+                            }
+                        }
+                    });
+                }
+            }).start();
+        }
+
+        @JavascriptInterface
+        public void printIpp(final String printerIp, final String imageSource, final int copies, final String format, final boolean fallbackToDialog) {
+            final int safeCopies = Math.max(1, Math.min(6, copies));
+            final String safeFormat = "newspaper".equalsIgnoreCase(format) ? "newspaper" : "strips";
+
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final byte[] rawBytes = loadBytesFromSource(imageSource);
+                    if (rawBytes == null || rawBytes.length == 0) {
+                        notifyPrintResult(false, "android_ipp", "Could not load photo bytes.");
+                        return;
+                    }
+
+                    String host = (printerIp == null) ? "" : printerIp.trim();
+                    host = host.replaceAll("^https?://", "");
+                    int slash = host.indexOf('/');
+                    if (slash >= 0) host = host.substring(0, slash);
+                    int colon = host.indexOf(':');
+                    if (colon >= 0) host = host.substring(0, colon);
+                    host = host.trim();
+
+                    boolean sentOk = false;
+                    String errMsg = "Printer IP missing or unreachable.";
+
+                    if (!host.isEmpty()) {
+                        try {
+                            String ippUri = "ipp://" + host + ":631/ipp/print";
+                            String httpUrl = "http://" + host + ":631/ipp/print";
+                            byte[] jpegBytes = ensureJpegBytes(rawBytes);
+                            byte[] ippBody = buildIppPrintJobPayload(ippUri, "ClickMadiPrint", safeCopies, jpegBytes);
+
+                            URL url = new URL(httpUrl);
+                            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                            conn.setConnectTimeout(4000);
+                            conn.setReadTimeout(10000);
+                            conn.setRequestMethod("POST");
+                            conn.setDoOutput(true);
+                            conn.setRequestProperty("Content-Type", "application/ipp");
+                            conn.setFixedLengthStreamingMode(ippBody.length);
+
+                            OutputStream os = conn.getOutputStream();
+                            os.write(ippBody);
+                            os.flush();
+                            os.close();
+
+                            int code = conn.getResponseCode();
+                            conn.disconnect();
+                            if (code >= 200 && code < 300) {
+                                sentOk = true;
+                            } else {
+                                errMsg = "Printer returned HTTP " + code;
+                            }
+                        } catch (Exception e) {
+                            errMsg = e.getMessage() != null ? e.getMessage() : "IPP connection failed";
+                        }
+                    }
+
+                    if (sentOk) {
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "Sent " + safeCopies + " print" + (safeCopies == 1 ? "" : "s") + " to printer", Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                        notifyPrintResult(true, "android_ipp", "Sent directly to LAN printer.");
+                    } else if (fallbackToDialog) {
+                        final Bitmap bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length);
+                        if (bitmap != null) {
+                            final String finalErr = errMsg;
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    Toast.makeText(MainActivity.this, "Direct Wi-Fi print unavailable — opening Android Print", Toast.LENGTH_SHORT).show();
+                                    try {
+                                        startNativePrintJob(bitmap, "ClickMadiPrint", safeCopies, safeFormat);
+                                        notifyPrintResult(true, "android_print_manager", "Fell back to Android print dialog (" + finalErr + ").");
+                                    } catch (Exception e) {
+                                        notifyPrintResult(false, "android_print_manager", "Print fallback failed: " + e.getMessage());
+                                    }
+                                }
+                            });
+                        } else {
+                            notifyPrintResult(false, "android_ipp", errMsg);
+                        }
+                    } else {
+                        notifyPrintResult(false, "android_ipp", errMsg);
+                    }
+                }
+            }).start();
+        }
+    }
+
+    private void notifyPrintResult(final boolean ok, final String method, final String message) {
+        final String safeMsg = (message == null ? "" : message)
+                .replace("\\", "\\\\")
+                .replace("'", "\\'")
+                .replace("\n", " ")
+                .replace("\r", " ");
+        final String js = "window.__onAndroidPrintResult && window.__onAndroidPrintResult({ok:"
+                + (ok ? "true" : "false")
+                + ",method:'" + method + "',message:'" + safeMsg + "'});";
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (mWebView != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                        mWebView.evaluateJavascript(js, null);
+                    } else {
+                        mWebView.loadUrl("javascript:" + js);
+                    }
+                }
+            }
+        });
+    }
+
+    private byte[] loadBytesFromSource(String imageSource) {
+        if (imageSource == null || imageSource.trim().isEmpty()) {
+            return null;
+        }
+        String src = imageSource.trim();
+        try {
+            if (src.startsWith("data:")) {
+                int comma = src.indexOf(',');
+                if (comma < 0) return null;
+                return Base64.decode(src.substring(comma + 1), Base64.DEFAULT);
+            }
+            String fullUrl = src;
+            if (src.startsWith("/")) {
+                String base = mCurrentTargetUrl;
+                if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+                fullUrl = base + src;
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(12000);
+            String cookies = CookieManager.getInstance().getCookie(fullUrl);
+            if (cookies != null && !cookies.isEmpty()) {
+                conn.setRequestProperty("Cookie", cookies);
+            }
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                out.write(buf, 0, n);
+            }
+            in.close();
+            conn.disconnect();
+            return out.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private Bitmap loadBitmapFromSource(String imageSource) {
+        byte[] bytes = loadBytesFromSource(imageSource);
+        if (bytes == null || bytes.length == 0) return null;
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+    }
+
+    private byte[] ensureJpegBytes(byte[] raw) {
+        // If already JPEG (FF D8), keep original bytes for maximum speed and quality
+        if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xD8) {
+            return raw;
+        }
+        Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length);
+        if (bmp == null) return raw;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, 92, out);
+        return out.toByteArray();
+    }
+
+    private byte[] buildIppAttr(int tag, String name, String value) {
+        byte[] n = name.getBytes(StandardCharsets.UTF_8);
+        byte[] v = value.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buf = ByteBuffer.allocate(1 + 2 + n.length + 2 + v.length);
+        buf.put((byte) tag);
+        buf.putShort((short) n.length);
+        buf.put(n);
+        buf.putShort((short) v.length);
+        buf.put(v);
+        return buf.array();
+    }
+
+    private byte[] buildIppInt(int tag, String name, int val) {
+        byte[] n = name.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buf = ByteBuffer.allocate(1 + 2 + n.length + 2 + 4);
+        buf.put((byte) tag);
+        buf.putShort((short) n.length);
+        buf.put(n);
+        buf.putShort((short) 4);
+        buf.putInt(val);
+        return buf.array();
+    }
+
+    private byte[] buildIppPrintJobPayload(String printerUri, String jobName, int copies, byte[] jpegBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(jpegBytes.length + 512);
+        // IPP 2.0, Print-Job (0x0002), Request ID 1, operation-attributes-tag (0x01)
+        out.write(new byte[]{0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x01});
+        out.write(buildIppAttr(0x47, "attributes-charset", "utf-8"));
+        out.write(buildIppAttr(0x48, "attributes-natural-language", "en"));
+        out.write(buildIppAttr(0x45, "printer-uri", printerUri));
+        out.write(buildIppAttr(0x42, "requesting-user-name", "ClickMadiKiosk"));
+        out.write(buildIppAttr(0x42, "job-name", jobName));
+        out.write(buildIppAttr(0x49, "document-format", "image/jpeg"));
+        // job-attributes-tag (0x02)
+        out.write(0x02);
+        out.write(buildIppInt(0x21, "copies", copies));
+        // end-of-attributes-tag (0x03)
+        out.write(0x03);
+        out.write(jpegBytes);
+        return out.toByteArray();
+    }
+
+    private void startNativePrintJob(final Bitmap bitmap, final String jobName, final int copies, final String format) {
+        PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+        if (printManager == null) {
+            throw new IllegalStateException("Android PrintManager unavailable on this device.");
+        }
+
+        PrintAttributes.MediaSize mediaSize = "newspaper".equals(format)
+                ? new PrintAttributes.MediaSize("NA_5X7", "5x7 in", 5000, 7000)
+                : PrintAttributes.MediaSize.NA_INDEX_4X6;
+
+        PrintAttributes attributes = new PrintAttributes.Builder()
+                .setMediaSize(mediaSize)
+                .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
+                .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+                .build();
+
+        PrintDocumentAdapter adapter = new PrintDocumentAdapter() {
+            private PrintedPdfDocument pdfDocument;
+            private int totalPages = copies;
+
+            @Override
+            public void onLayout(PrintAttributes oldAttributes,
+                                 PrintAttributes newAttributes,
+                                 CancellationSignal cancellationSignal,
+                                 LayoutResultCallback callback,
+                                 Bundle extras) {
+                pdfDocument = new PrintedPdfDocument(MainActivity.this, newAttributes);
+                if (cancellationSignal.isCanceled()) {
+                    callback.onLayoutCancelled();
+                    return;
+                }
+                PrintDocumentInfo info = new PrintDocumentInfo.Builder(jobName + ".pdf")
+                        .setContentType(PrintDocumentInfo.CONTENT_TYPE_PHOTO)
+                        .setPageCount(totalPages)
+                        .build();
+                callback.onLayoutFinished(info, true);
+            }
+
+            @Override
+            public void onWrite(PageRange[] pages,
+                                ParcelFileDescriptor destination,
+                                CancellationSignal cancellationSignal,
+                                WriteResultCallback callback) {
+                if (pdfDocument == null) {
+                    callback.onWriteFailed("PDF document not initialized");
+                    return;
+                }
+                Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                for (int i = 0; i < totalPages; i++) {
+                    if (cancellationSignal.isCanceled()) {
+                        callback.onWriteCancelled();
+                        pdfDocument.close();
+                        pdfDocument = null;
+                        return;
+                    }
+                    PdfDocument.Page page = pdfDocument.startPage(i);
+                    Canvas canvas = page.getCanvas();
+                    canvas.drawColor(Color.WHITE);
+                    int pageW = canvas.getWidth();
+                    int pageH = canvas.getHeight();
+                    int bmpW = bitmap.getWidth();
+                    int bmpH = bitmap.getHeight();
+                    float scale = Math.min((float) pageW / bmpW, (float) pageH / bmpH);
+                    int drawW = Math.round(bmpW * scale);
+                    int drawH = Math.round(bmpH * scale);
+                    int left = (pageW - drawW) / 2;
+                    int top = (pageH - drawH) / 2;
+                    canvas.drawBitmap(bitmap, null, new Rect(left, top, left + drawW, top + drawH), paint);
+                    pdfDocument.finishPage(page);
+                }
+
+                try {
+                    pdfDocument.writeTo(new FileOutputStream(destination.getFileDescriptor()));
+                    callback.onWriteFinished(new PageRange[]{PageRange.ALL_PAGES});
+                } catch (IOException e) {
+                    callback.onWriteFailed(e.getMessage());
+                } finally {
+                    pdfDocument.close();
+                    pdfDocument = null;
+                }
+            }
+        };
+
+        printManager.print(jobName, adapter, attributes);
     }
 }

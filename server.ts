@@ -1,19 +1,28 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import http from 'http';
+import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
   DEFAULT_KIOSK_SETTINGS,
   getSessionPriceAndSheets,
+  type AnalyticsReport,
+  type BoothDevice,
+  type CouponCode,
+  type CouponDiscountType,
   type KioskSession,
   type KioskSettings,
   type LiveKioskTelemetry,
+  type PaymentMethod,
   type PaymentRecord,
   type PhotoStyle,
   type PrintFormat,
+  type PrintJobRecord,
   type RemoteCommand,
   type RemoteCommandType,
   type SessionStatus,
@@ -56,8 +65,13 @@ interface PersistedStore {
   settings: KioskSettings;
   adminPasscodeHash?: string;
   adminSecret?: string;
+  eventLogoFile?: string | null;
+  eventLogoUpdatedAt?: string | null;
   sessions: KioskSession[];
   payments: PaymentRecord[];
+  coupons: CouponCode[];
+  printJobs: PrintJobRecord[];
+  booths: BoothDevice[];
   activity: ActivityLogItem[];
 }
 
@@ -76,8 +90,13 @@ function loadStore(): PersistedStore {
     const initial: PersistedStore = {
       settings: { ...DEFAULT_KIOSK_SETTINGS },
       adminSecret: crypto.randomBytes(32).toString('hex'),
+      eventLogoFile: null,
+      eventLogoUpdatedAt: null,
       sessions: [],
       payments: [],
+      coupons: [],
+      printJobs: [],
+      booths: [],
       activity: [],
     };
     writeJsonAtomicSync(STORE_PATH, initial);
@@ -98,8 +117,9 @@ function loadStore(): PersistedStore {
           ...(parsed.settings?.prices || {}),
         },
       };
-      if (mergedSettings.paymentGateway === 'upi_direct' && !mergedSettings.upiVpa.trim()) {
-        mergedSettings.paymentGateway = isRazorpayConfigured() ? 'razorpay' : 'mock';
+      const allowedGateways = ['mock', 'upi_direct', 'razorpay'] as const;
+      if (!allowedGateways.includes(mergedSettings.paymentGateway)) {
+        mergedSettings.paymentGateway = 'mock';
       }
       const adminSecret =
         typeof parsed.adminSecret === 'string' && parsed.adminSecret.length >= 32
@@ -109,8 +129,14 @@ function loadStore(): PersistedStore {
         settings: mergedSettings,
         adminPasscodeHash: parsed.adminPasscodeHash,
         adminSecret,
+        eventLogoFile: typeof parsed.eventLogoFile === 'string' ? parsed.eventLogoFile : null,
+        eventLogoUpdatedAt:
+          typeof parsed.eventLogoUpdatedAt === 'string' ? parsed.eventLogoUpdatedAt : null,
         sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
         payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+        coupons: Array.isArray(parsed.coupons) ? parsed.coupons : [],
+        printJobs: Array.isArray(parsed.printJobs) ? parsed.printJobs : [],
+        booths: Array.isArray(parsed.booths) ? parsed.booths : [],
         activity: Array.isArray(parsed.activity) ? parsed.activity : [],
       };
     } catch {
@@ -140,8 +166,13 @@ function loadStore(): PersistedStore {
   return {
     settings: { ...DEFAULT_KIOSK_SETTINGS },
     adminSecret: crypto.randomBytes(32).toString('hex'),
+    eventLogoFile: null,
+    eventLogoUpdatedAt: null,
     sessions: [],
     payments: [],
+    coupons: [],
+    printJobs: [],
+    booths: [],
     activity: [],
   };
 }
@@ -488,13 +519,36 @@ function requireBoothOrAdminAuth(req: Request, res: Response, next: NextFunction
   next();
 }
 
+function resolveEventLogoPath(filename: string | null | undefined): string | null {
+  if (!filename || !/^event-logo\.(png|jpg|webp)$/i.test(filename)) return null;
+  const resolved = path.resolve(IMAGES_DIR, filename);
+  if (!resolved.startsWith(IMAGES_DIR + path.sep)) return null;
+  return fs.existsSync(resolved) ? resolved : null;
+}
+
+function getEventLogoMime(filePath: string): string {
+  if (filePath.endsWith('.jpg')) return 'image/jpeg';
+  if (filePath.endsWith('.webp')) return 'image/webp';
+  return 'image/png';
+}
+
+function resolveBoomerangPath(token: string): string | null {
+  if (!/^[a-f0-9]+$/i.test(token)) return null;
+  const resolved = path.resolve(IMAGES_DIR, `${token}-boomerang.gif`);
+  if (!resolved.startsWith(IMAGES_DIR + path.sep)) return null;
+  return resolved;
+}
+
 function publicSettings(settings: KioskSettings) {
   const { operatorPin, ...rest } = settings;
+  const hasEventLogo = Boolean(resolveEventLogoPath(store.eventLogoFile));
   return {
     ...rest,
     hasPin: Boolean(operatorPin && operatorPin.length > 0),
     razorpayConfigured: isRazorpayConfigured(),
     remoteWatchCamera,
+    hasEventLogo,
+    eventLogoUpdatedAt: hasEventLogo ? store.eventLogoUpdatedAt || null : null,
   };
 }
 
@@ -554,6 +608,14 @@ function deleteSessionImages(token: string): void {
       // ignore
     }
   }
+  const gifPath = resolveBoomerangPath(token);
+  if (gifPath && fs.existsSync(gifPath)) {
+    try {
+      fs.unlinkSync(gifPath);
+    } catch {
+      // ignore
+    }
+  }
   for (const bts of findBtsFiles(token)) {
     try {
       fs.unlinkSync(bts.filePath);
@@ -561,6 +623,174 @@ function deleteSessionImages(token: string): void {
       // ignore
     }
   }
+}
+
+function sanitizeBoothId(raw: unknown): string {
+  if (typeof raw !== 'string') return 'booth-1';
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+  return cleaned || 'booth-1';
+}
+
+function normalizeCouponCode(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+}
+
+function computeCouponDiscount(
+  coupon: CouponCode,
+  amountInr: number
+): { discountInr: number; finalInr: number } {
+  const safeAmount = Math.max(0, Math.round(amountInr));
+  let discountInr = 0;
+  if (coupon.type === 'free') {
+    discountInr = safeAmount;
+  } else if (coupon.type === 'percent') {
+    const pct = Math.max(0, Math.min(100, Number(coupon.value) || 0));
+    discountInr = Math.round((safeAmount * pct) / 100);
+  } else {
+    discountInr = Math.round(Math.max(0, Number(coupon.value) || 0));
+  }
+  discountInr = Math.min(safeAmount, discountInr);
+  return { discountInr, finalInr: Math.max(0, safeAmount - discountInr) };
+}
+
+function inferPaymentMethod(payment: PaymentRecord): PaymentMethod {
+  if (payment.paymentMethod) return payment.paymentMethod;
+  if (payment.amountInr <= 0 && payment.couponCode) return 'coupon';
+  if (payment.amountInr <= 0) return 'free';
+  if (payment.gatewayPaymentId?.startsWith('cash_')) return 'cash';
+  if (payment.gateway === 'razorpay') return 'razorpay';
+  if (payment.gateway === 'upi_direct') return 'upi_direct';
+  return 'mock';
+}
+
+function buildAnalyticsReport(tzShiftMs: number): AnalyticsReport {
+  const toLocalDate = (iso: string) => new Date(new Date(iso).getTime() + tzShiftMs);
+  const toLocalKey = (iso: string) => toLocalDate(iso).toISOString().slice(0, 10);
+
+  const dayMap = new Map<string, { date: string; label: string; revenueInr: number; prints: number }>();
+  const nowShifted = Date.now() + tzShiftMs;
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(nowShifted - i * 86400000);
+    const key = d.toISOString().slice(0, 10);
+    const label = d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', timeZone: 'UTC' });
+    dayMap.set(key, { date: key, label, revenueInr: 0, prints: 0 });
+  }
+
+  const hourCounts = Array.from({ length: 24 }, (_, hour) => ({ hour, count: 0 }));
+  const formatSplit = { strips: 0, newspaper: 0 };
+
+  for (const s of store.sessions) {
+    if (s.status === 'printed') {
+      if (s.format === 'newspaper') formatSplit.newspaper += 1;
+      else formatSplit.strips += 1;
+      const dayEntry = dayMap.get(toLocalKey(s.createdAt));
+      if (dayEntry) dayEntry.prints += 1;
+    }
+    if (s.status === 'printed' || s.status === 'paid' || s.status === 'capturing') {
+      const hr = toLocalDate(s.createdAt).getUTCHours();
+      if (hr >= 0 && hr < 24) hourCounts[hr].count += 1;
+    }
+  }
+
+  const methodTotals = new Map<PaymentMethod, { count: number; revenueInr: number }>();
+  let grossInr = 0;
+
+  for (const p of store.payments) {
+    if (p.status !== 'paid') continue;
+    const method = inferPaymentMethod(p);
+    const prev = methodTotals.get(method) || { count: 0, revenueInr: 0 };
+    prev.count += 1;
+    prev.revenueInr += p.amountInr;
+    methodTotals.set(method, prev);
+    grossInr += p.amountInr;
+
+    const dayEntry = dayMap.get(toLocalKey(p.paidAt || p.createdAt));
+    if (dayEntry) dayEntry.revenueInr += p.amountInr;
+  }
+
+  const methodBreakdown = Array.from(methodTotals.entries())
+    .map(([method, stats]) => ({ method, count: stats.count, revenueInr: stats.revenueInr }))
+    .sort((a, b) => b.revenueInr - a.revenueInr || b.count - a.count);
+
+  const gstPercent = Math.max(0, Math.min(50, Number(store.settings.gstPercent) || 0));
+  const taxableInr =
+    gstPercent > 0 ? Math.round((grossInr / (1 + gstPercent / 100)) * 100) / 100 : grossInr;
+  const gstInr = Math.round((grossInr - taxableInr) * 100) / 100;
+
+  return {
+    last7Days: Array.from(dayMap.values()),
+    formatSplit,
+    peakHours: hourCounts,
+    methodBreakdown,
+    gstSummary: {
+      grossInr,
+      taxableInr,
+      gstInr,
+      gstPercent,
+      gstin: store.settings.gstin || '',
+    },
+  };
+}
+
+function validateLanPrinterHost(rawHost: string): { host: string } | { error: string } {
+  const sanitizedHost = rawHost
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .split('/')[0]
+    .split(':')[0]
+    .trim();
+  const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(sanitizedHost);
+  const isMdns = /^[a-z0-9-]+\.local$/i.test(sanitizedHost);
+  const blockedHost =
+    !sanitizedHost ||
+    sanitizedHost.startsWith('127.') ||
+    sanitizedHost.startsWith('169.254.') ||
+    sanitizedHost === '0.0.0.0' ||
+    sanitizedHost.toLowerCase() === 'localhost';
+  if (blockedHost || (!isIpv4 && !isMdns)) {
+    return { error: 'Enter a valid LAN IPv4 address (e.g. 192.168.1.50) or .local hostname.' };
+  }
+  if (isIpv4) {
+    const octets = sanitizedHost.split('.').map(Number);
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
+      return { error: 'Invalid IPv4 address.' };
+    }
+    const isPrivate =
+      octets[0] === 10 ||
+      (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) ||
+      (octets[0] === 192 && octets[1] === 168);
+    if (!isPrivate) {
+      return { error: 'Only local LAN printer addresses (192.168.x.x, 10.x.x.x, 172.16–31.x.x, or .local) are allowed.' };
+    }
+  }
+  return { host: sanitizedHost };
+}
+
+function probeTcpPort(host: string, port: number, timeoutMs = 2000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    try {
+      socket.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
 }
 
 function escapeHtml(value: string): string {
@@ -622,7 +852,10 @@ function pushActivity(type: string, message: string, sessionId?: string): void {
   broadcastSse(adminSseClients, 'activity', item);
 }
 
-function sendRemoteCommandToKiosk(type: RemoteCommandType, payload?: Record<string, unknown>): RemoteCommand {
+function sendRemoteCommandToKiosk(
+  type: RemoteCommandType,
+  payload?: Record<string, unknown>
+): RemoteCommand {
   const cmd: RemoteCommand = {
     id: crypto.randomUUID(),
     type,
@@ -636,7 +869,8 @@ function sendRemoteCommandToKiosk(type: RemoteCommandType, payload?: Record<stri
 function markPaymentPaid(
   payment: PaymentRecord,
   gatewayPaymentId: string,
-  source: string
+  source: string,
+  paymentMethod?: PaymentMethod
 ): { session: KioskSession | undefined; latePayment: boolean } {
   const session = store.sessions.find((s) => s.id === payment.sessionId);
   if (
@@ -687,6 +921,7 @@ function markPaymentPaid(
 
   payment.status = 'paid';
   payment.gatewayPaymentId = gatewayPaymentId;
+  payment.paymentMethod = paymentMethod || inferPaymentMethod(payment);
   payment.paidAt = nowIso;
 
   if (session) {
@@ -695,7 +930,12 @@ function markPaymentPaid(
     session.events.push({
       id: crypto.randomUUID(),
       type: 'payment_confirmed',
-      payload: { amountInr: payment.amountInr, gatewayPaymentId, source },
+      payload: {
+        amountInr: payment.amountInr,
+        gatewayPaymentId,
+        source,
+        paymentMethod: payment.paymentMethod,
+      },
       createdAt: nowIso,
     });
   }
@@ -718,9 +958,10 @@ function purgeExpiredImagesAndOrders(): void {
   let changed = false;
 
   for (const session of store.sessions) {
-    if (session.hasImage && new Date(session.expiresAt).getTime() <= now) {
+    if ((session.hasImage || session.hasBoomerang) && new Date(session.expiresAt).getTime() <= now) {
       deleteSessionImages(session.galleryToken);
       session.hasImage = false;
+      session.hasBoomerang = false;
       session.btsCount = 0;
       changed = true;
     }
@@ -751,6 +992,11 @@ function purgeExpiredImagesAndOrders(): void {
   if (liveTelemetry.online && now - new Date(liveTelemetry.lastSeen).getTime() > 15000) {
     liveTelemetry = { ...liveTelemetry, online: false };
     broadcastSse(adminSseClients, 'telemetry', liveTelemetry);
+  }
+  for (const booth of store.booths) {
+    if (booth.online && now - new Date(booth.lastSeen).getTime() > 15000) {
+      booth.online = false;
+    }
   }
 
   if (changed) {
@@ -1084,6 +1330,17 @@ async function startServer() {
     res.json(publicSettings(store.settings));
   });
 
+  app.get('/api/event-logo', (_req, res) => {
+    const logoPath = resolveEventLogoPath(store.eventLogoFile);
+    if (!logoPath) {
+      res.status(404).send('No event logo uploaded');
+      return;
+    }
+    res.setHeader('Content-Type', getEventLogoMime(logoPath));
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    fs.createReadStream(logoPath).pipe(res);
+  });
+
   // --- Kiosk Tablet Real-Time Endpoints ---
   app.get('/api/realtime/kiosk', requireBoothOrAdminAuth, (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -1123,10 +1380,37 @@ async function startServer() {
           ? body.cameraError.slice(0, 180)
           : liveTelemetry.cameraError;
 
+    const boothId = sanitizeBoothId(body.boothId);
+    const nowIso = new Date().toISOString();
+    const screen = body.screen || liveTelemetry.screen;
+    let boothRecord = store.booths.find((b) => b.id === boothId);
+    if (!boothRecord) {
+      boothRecord = {
+        id: boothId,
+        label: `Booth ${store.booths.length + 1}`,
+        online: true,
+        lastSeen: nowIso,
+        screen,
+      };
+      store.booths.push(boothRecord);
+      if (store.booths.length > 20) {
+        store.booths = store.booths.slice(-20);
+      }
+      saveStoreSoon(500);
+    } else {
+      boothRecord.online = true;
+      boothRecord.lastSeen = nowIso;
+      boothRecord.screen = screen;
+    }
+    if (typeof (body as { appVersion?: unknown }).appVersion === 'string') {
+      boothRecord.appVersion = ((body as { appVersion?: string }).appVersion || '').slice(0, 32);
+    }
+
     liveTelemetry = {
       online: true,
-      lastSeen: new Date().toISOString(),
-      screen: body.screen || liveTelemetry.screen,
+      lastSeen: nowIso,
+      boothId,
+      screen,
       activeSessionId:
         body.activeSessionId !== undefined ? body.activeSessionId : liveTelemetry.activeSessionId,
       pendingAmountInr:
@@ -1253,6 +1537,10 @@ async function startServer() {
       config: publicSettings(store.settings),
       sessions: store.sessions,
       payments: store.payments,
+      coupons: store.coupons,
+      printJobs: store.printJobs.slice(0, 60),
+      booths: store.booths,
+      analytics: buildAnalyticsReport(tzShiftMs),
       activity: store.activity.slice(0, 60),
       summary: {
         totalSessions: store.sessions.length,
@@ -1281,6 +1569,7 @@ async function startServer() {
       'TRIGGER_RETAKE',
       'FORCE_PRINT',
       'REPRINT_SESSION',
+      'TEST_PRINT',
       'SET_OUT_OF_SERVICE',
       'SET_ANNOUNCEMENT',
       'TOGGLE_CAMERA_MONITOR',
@@ -1394,6 +1683,7 @@ async function startServer() {
 
     if (type === 'CONFIRM_PAYMENT') {
       const sid = typeof payload.sessionId === 'string' ? payload.sessionId : '';
+      const isCash = payload.method === 'cash';
       const payment =
         (sid
           ? store.payments.find((p) => p.sessionId === sid && p.status === 'pending')
@@ -1402,8 +1692,19 @@ async function startServer() {
         res.status(404).json({ ok: false, error: 'No pending payment found to approve.' });
         return;
       }
-      markPaymentPaid(payment, `remote_${crypto.randomBytes(4).toString('hex')}`, 'remote_operator');
-      pushActivity('remote_command', `Remote operator confirmed payment`);
+      const prefix = isCash ? 'cash_' : 'remote_';
+      markPaymentPaid(
+        payment,
+        `${prefix}${crypto.randomBytes(4).toString('hex')}`,
+        isCash ? 'cash_override' : 'remote_operator',
+        isCash ? 'cash' : undefined
+      );
+      pushActivity(
+        'remote_command',
+        isCash
+          ? `Cash received approved (₹${payment.amountInr})`
+          : `Remote operator confirmed payment`
+      );
       res.json({
         ok: true,
         command: {
@@ -1480,7 +1781,7 @@ async function startServer() {
       try {
         if (fs.existsSync(IMAGES_DIR)) {
           for (const file of fs.readdirSync(IMAGES_DIR)) {
-            if (/\.(png|jpe?g|webp)$/i.test(file)) {
+            if (/\.(png|jpe?g|webp|gif)$/i.test(file) && !/^event-logo\./i.test(file)) {
               fs.unlinkSync(path.join(IMAGES_DIR, file));
             }
           }
@@ -1536,8 +1837,9 @@ async function startServer() {
     try {
       if (fs.existsSync(IMAGES_DIR)) {
         for (const file of fs.readdirSync(IMAGES_DIR)) {
-          if (!/\.(png|jpe?g|webp)$/i.test(file)) continue;
-          const tokenMatch = /^([a-f0-9]+)(?:-bts-\d+)?\.(?:png|jpe?g|webp)$/i.exec(file);
+          if (/^event-logo\./i.test(file)) continue;
+          if (!/\.(png|jpe?g|webp|gif)$/i.test(file)) continue;
+          const tokenMatch = /^([a-f0-9]+)(?:-bts-\d+|-boomerang)?\.(?:png|jpe?g|webp|gif)$/i.exec(file);
           if (!tokenMatch || !activeTokens.has(tokenMatch[1].toLowerCase())) {
             fs.unlinkSync(path.join(IMAGES_DIR, file));
           }
@@ -1680,6 +1982,408 @@ async function startServer() {
     res.json({ ok: true, payment, session });
   });
 
+  // --- Event Branding Logo Upload ---
+  app.post('/api/admin/event-logo', requireAdminAuth, (req, res) => {
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+    const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({ error: 'Upload a PNG, JPG, or WebP image logo.' });
+      return;
+    }
+    const rawFmt = match[1].toLowerCase();
+    const ext = rawFmt === 'jpeg' || rawFmt === 'jpg' ? 'jpg' : rawFmt === 'webp' ? 'webp' : 'png';
+    const buf = Buffer.from(match[2], 'base64');
+    if (buf.length === 0 || buf.length > 2 * 1024 * 1024) {
+      res.status(400).json({ error: 'Logo image must be under 2 MB.' });
+      return;
+    }
+    ensureStorageDirs();
+    for (const old of ['event-logo.png', 'event-logo.jpg', 'event-logo.webp']) {
+      const p = path.resolve(IMAGES_DIR, old);
+      if (p.startsWith(IMAGES_DIR + path.sep) && fs.existsSync(p)) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const filename = `event-logo.${ext}`;
+    const targetPath = path.resolve(IMAGES_DIR, filename);
+    if (!targetPath.startsWith(IMAGES_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid logo path.' });
+      return;
+    }
+    fs.writeFileSync(targetPath, buf);
+    store.eventLogoFile = filename;
+    store.eventLogoUpdatedAt = new Date().toISOString();
+    store.settings.eventLogoEnabled = true;
+    saveStore();
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    pushActivity('config_updated', 'Uploaded custom event logo');
+    res.json({ ok: true, config: publicSettings(store.settings) });
+  });
+
+  app.delete('/api/admin/event-logo', requireAdminAuth, (_req, res) => {
+    for (const old of ['event-logo.png', 'event-logo.jpg', 'event-logo.webp']) {
+      const p = path.resolve(IMAGES_DIR, old);
+      if (p.startsWith(IMAGES_DIR + path.sep) && fs.existsSync(p)) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    store.eventLogoFile = null;
+    store.eventLogoUpdatedAt = null;
+    store.settings.eventLogoEnabled = false;
+    saveStore();
+    broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
+    broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
+    pushActivity('config_updated', 'Removed custom event logo');
+    res.json({ ok: true, config: publicSettings(store.settings) });
+  });
+
+  // --- Promo Codes & Coupons (Admin CRUD + Guest Validation) ---
+  app.get('/api/admin/coupons', requireAdminAuth, (_req, res) => {
+    res.json({ coupons: store.coupons });
+  });
+
+  app.post('/api/admin/coupons', requireAdminAuth, (req, res) => {
+    const code = normalizeCouponCode(req.body?.code);
+    if (code.length < 3) {
+      res.status(400).json({ error: 'Coupon code must be at least 3 letters/numbers.' });
+      return;
+    }
+    if (store.coupons.some((c) => c.code === code)) {
+      res.status(409).json({ error: `Coupon code "${code}" already exists.` });
+      return;
+    }
+    const rawType = req.body?.type;
+    const type: CouponDiscountType =
+      rawType === 'percent' || rawType === 'flat' ? rawType : 'free';
+    const rawValue = Number(req.body?.value);
+    const value =
+      type === 'free'
+        ? 100
+        : type === 'percent'
+          ? Math.max(1, Math.min(100, Math.round(rawValue || 0)))
+          : Math.max(1, Math.min(10000, Math.round(rawValue || 0)));
+    const maxUsesRaw = Number(req.body?.maxUses);
+    const maxUses =
+      Number.isFinite(maxUsesRaw) && maxUsesRaw > 0 ? Math.min(100000, Math.round(maxUsesRaw)) : null;
+
+    const coupon: CouponCode = {
+      id: crypto.randomUUID(),
+      code,
+      type,
+      value,
+      maxUses,
+      usedCount: 0,
+      active: req.body?.active !== false,
+      note: typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 80) : undefined,
+      createdAt: new Date().toISOString(),
+    };
+    store.coupons.unshift(coupon);
+    saveStore();
+    pushActivity('coupon_created', `Created promo code ${coupon.code}`);
+    res.status(201).json({ coupon, coupons: store.coupons });
+  });
+
+  app.patch('/api/admin/coupons/:id', requireAdminAuth, (req, res) => {
+    const coupon = store.coupons.find((c) => c.id === req.params.id);
+    if (!coupon) {
+      res.status(404).json({ error: 'Coupon not found' });
+      return;
+    }
+    if (typeof req.body?.active === 'boolean') coupon.active = req.body.active;
+    if (typeof req.body?.note === 'string') coupon.note = req.body.note.trim().slice(0, 80);
+    if (req.body?.maxUses === null) {
+      coupon.maxUses = null;
+    } else if (req.body?.maxUses !== undefined) {
+      const m = Number(req.body.maxUses);
+      if (Number.isFinite(m) && m > 0) coupon.maxUses = Math.round(m);
+    }
+    saveStore();
+    res.json({ coupon, coupons: store.coupons });
+  });
+
+  app.delete('/api/admin/coupons/:id', requireAdminAuth, (req, res) => {
+    const idx = store.coupons.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Coupon not found' });
+      return;
+    }
+    const [removed] = store.coupons.splice(idx, 1);
+    saveStore();
+    pushActivity('coupon_deleted', `Deleted promo code ${removed.code}`);
+    res.json({ ok: true, coupons: store.coupons });
+  });
+
+  app.post('/api/coupons/validate', requireBoothOrAdminAuth, (req, res) => {
+    const code = normalizeCouponCode(req.body?.code);
+    const amountInr = Number(req.body?.amountInr) || 0;
+    const coupon = store.coupons.find((c) => c.code === code && c.active);
+    if (!coupon) {
+      res.status(404).json({ valid: false, error: 'Invalid or inactive promo code.' });
+      return;
+    }
+    if (coupon.maxUses !== null && coupon.usedCount >= coupon.maxUses) {
+      res.status(400).json({ valid: false, error: 'This promo code has reached its usage limit.' });
+      return;
+    }
+    const { discountInr, finalInr } = computeCouponDiscount(coupon, amountInr);
+    res.json({
+      valid: true,
+      code: coupon.code,
+      type: coupon.type,
+      value: coupon.value,
+      discountInr,
+      finalInr,
+    });
+  });
+
+  app.post('/api/sessions/:id/apply-coupon', requireBoothOrAdminAuth, (req, res) => {
+    const session = store.sessions.find((s) => s.id === req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    if (session.status === 'paid' || session.status === 'printed') {
+      res.status(400).json({ error: 'Session is already paid.' });
+      return;
+    }
+    if (session.couponCode) {
+      res.status(400).json({ error: `Promo code ${session.couponCode} is already applied.` });
+      return;
+    }
+    const code = normalizeCouponCode(req.body?.code);
+    const coupon = store.coupons.find((c) => c.code === code && c.active);
+    if (!coupon) {
+      res.status(404).json({ error: 'Invalid or inactive promo code.' });
+      return;
+    }
+    if (coupon.maxUses !== null && coupon.usedCount >= coupon.maxUses) {
+      res.status(400).json({ error: 'This promo code has reached its usage limit.' });
+      return;
+    }
+
+    const basePrice = session.originalPriceInr ?? session.priceInr;
+    const { discountInr, finalInr } = computeCouponDiscount(coupon, basePrice);
+    coupon.usedCount += 1;
+    session.originalPriceInr = basePrice;
+    session.discountInr = discountInr;
+    session.couponCode = coupon.code;
+    session.priceInr = finalInr;
+    session.updatedAt = new Date().toISOString();
+    session.events.push({
+      id: crypto.randomUUID(),
+      type: 'coupon_applied',
+      payload: { code: coupon.code, discountInr, finalInr },
+      createdAt: session.updatedAt,
+    });
+
+    // Expire any stale pending payment generated for the old higher amount
+    for (const old of store.payments) {
+      if (old.sessionId === session.id && old.status === 'pending') {
+        old.status = 'expired';
+        if (old.gateway === 'razorpay' && isRazorpayConfigured()) {
+          void getPaymentGateway('razorpay').closeQrCode?.(old.orderId);
+        }
+      }
+    }
+
+    let freeUnlocked = false;
+    if (finalInr === 0) {
+      freeUnlocked = true;
+      session.status = 'paid';
+      const nowIso = new Date().toISOString();
+      const freePayment: PaymentRecord = {
+        id: crypto.randomUUID(),
+        sessionId: session.id,
+        gateway: store.settings.paymentGateway,
+        paymentMethod: 'coupon',
+        orderId: `coupon_${crypto.randomBytes(4).toString('hex')}`,
+        amountInr: 0,
+        discountInr,
+        couponCode: coupon.code,
+        status: 'paid',
+        gatewayPaymentId: `cpn_${coupon.code}`,
+        qrPayload: '',
+        createdAt: nowIso,
+        paidAt: nowIso,
+        expiresAt: nowIso,
+      };
+      store.payments.unshift(freePayment);
+      session.paymentId = freePayment.id;
+      broadcastSse(adminSseClients, 'payment_update', { payment: freePayment, session });
+    }
+
+    saveStore();
+    pushActivity(
+      'coupon_applied',
+      `Applied code ${coupon.code} (−₹${discountInr}${freeUnlocked ? ', free session unlocked' : ''})`,
+      session.id
+    );
+    broadcastSse(adminSseClients, 'session_update', session);
+    res.json({ ok: true, freeUnlocked, discountInr, finalInr, couponCode: coupon.code, session });
+  });
+
+  // --- Cash / Manual Override ---
+  app.post('/api/admin/payments/cash-approve', requireAdminAuth, (req, res) => {
+    const paymentId = typeof req.body?.paymentId === 'string' ? req.body.paymentId : '';
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+    let payment = paymentId
+      ? store.payments.find((p) => p.id === paymentId)
+      : sessionId
+        ? store.payments.find((p) => p.sessionId === sessionId && p.status === 'pending')
+        : store.payments.find((p) => p.status === 'pending');
+
+    if (payment) {
+      const result = markPaymentPaid(
+        payment,
+        `cash_${crypto.randomBytes(4).toString('hex')}`,
+        'cash_received',
+        'cash'
+      );
+      res.json({ ok: true, payment, ...result });
+      return;
+    }
+
+    const session = sessionId
+      ? store.sessions.find((s) => s.id === sessionId)
+      : store.sessions.find((s) => s.status === 'awaiting_payment');
+    if (!session) {
+      res.status(404).json({ error: 'No pending cash payment or session found.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    payment = {
+      id: crypto.randomUUID(),
+      sessionId: session.id,
+      gateway: store.settings.paymentGateway,
+      paymentMethod: 'cash',
+      orderId: `cash_${crypto.randomBytes(4).toString('hex')}`,
+      amountInr: session.priceInr,
+      status: 'paid',
+      gatewayPaymentId: `cash_${crypto.randomBytes(4).toString('hex')}`,
+      qrPayload: '',
+      createdAt: nowIso,
+      paidAt: nowIso,
+      expiresAt: nowIso,
+    };
+    store.payments.unshift(payment);
+    session.paymentId = payment.id;
+    session.status = 'paid';
+    session.updatedAt = nowIso;
+    saveStore();
+    pushActivity('payment_paid', `Cash received: ₹${payment.amountInr}`, session.id);
+    broadcastSse(adminSseClients, 'payment_update', { payment, session });
+    sendRemoteCommandToKiosk('CONFIRM_PAYMENT', { sessionId: session.id });
+    res.json({ ok: true, payment, session });
+  });
+
+  // --- Printer Safeguards (Ping, Queue & Retry) ---
+  app.post('/api/admin/printer-status', requireAdminAuth, async (req, res) => {
+    const rawIp =
+      typeof req.body?.ip === 'string' && req.body.ip.trim()
+        ? req.body.ip.trim()
+        : (store.settings.selphyPrinterIp || '').trim();
+    if (!rawIp) {
+      res.json({
+        status: 'system_print',
+        ip: '',
+        message: 'No LAN IP configured — booth uses Android / USB / System Print dialog.',
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    const validated = validateLanPrinterHost(rawIp);
+    if ('error' in validated) {
+      res.status(400).json({ status: 'error', ip: rawIp, message: validated.error });
+      return;
+    }
+    const reachable = await probeTcpPort(validated.host, 631, 2000);
+    res.json({
+      status: reachable ? 'reachable' : 'unreachable_cloud_or_lan',
+      ip: validated.host,
+      message: reachable
+        ? `Printer ${validated.host}:631 is ONLINE and accepting IPP jobs.`
+        : `Could not reach ${validated.host}:631 from the server (normal if printer is on local kiosk Wi-Fi).`,
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/print-jobs', requireBoothOrAdminAuth, (req, res) => {
+    const job: PrintJobRecord = {
+      id: crypto.randomUUID(),
+      sessionId: typeof req.body?.sessionId === 'string' ? req.body.sessionId : undefined,
+      galleryToken: typeof req.body?.galleryToken === 'string' ? req.body.galleryToken : undefined,
+      format: req.body?.format === 'newspaper' ? 'newspaper' : 'strips',
+      copies: Math.max(1, Math.min(10, Math.round(Number(req.body?.copies) || 1))),
+      mode: typeof req.body?.mode === 'string' ? req.body.mode.slice(0, 32) : 'browser_print',
+      status:
+        req.body?.status === 'failed' || req.body?.status === 'queued' ? req.body.status : 'sent',
+      error: typeof req.body?.error === 'string' ? req.body.error.slice(0, 180) : undefined,
+      createdAt: new Date().toISOString(),
+      boothId: req.body?.boothId ? sanitizeBoothId(req.body.boothId) : undefined,
+    };
+    store.printJobs.unshift(job);
+    if (store.printJobs.length > 80) {
+      store.printJobs = store.printJobs.slice(0, 80);
+    }
+    saveStoreSoon(300);
+    broadcastSse(adminSseClients, 'print_job', job);
+    res.status(201).json({ job });
+  });
+
+  app.get('/api/admin/print-jobs', requireAdminAuth, (_req, res) => {
+    res.json({ printJobs: store.printJobs.slice(0, 60) });
+  });
+
+  app.post('/api/admin/print-jobs/:id/retry', requireAdminAuth, (req, res) => {
+    const job = store.printJobs.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Print job not found' });
+      return;
+    }
+    if (job.galleryToken) {
+      sendRemoteCommandToKiosk('REPRINT_SESSION', {
+        galleryToken: job.galleryToken,
+        format: job.format,
+        copies: job.copies,
+      });
+    } else {
+      sendRemoteCommandToKiosk('TEST_PRINT', { targetBoothId: job.boothId });
+    }
+    job.status = 'queued';
+    job.error = undefined;
+    saveStore();
+    broadcastSse(adminSseClients, 'print_job', job);
+    pushActivity('remote_command', `Retried print job (${job.format})`);
+    res.json({ ok: true, job });
+  });
+
+  // --- Multi-Booth Registry Rename ---
+  app.patch('/api/admin/booths/:id', requireAdminAuth, (req, res) => {
+    const id = sanitizeBoothId(req.params.id);
+    const booth = store.booths.find((b) => b.id === id);
+    if (!booth) {
+      res.status(404).json({ error: 'Booth not found' });
+      return;
+    }
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 40) : '';
+    if (!label) {
+      res.status(400).json({ error: 'Enter a valid booth name.' });
+      return;
+    }
+    booth.label = label;
+    saveStore();
+    res.json({ booth, booths: store.booths });
+  });
+
   // --- On-Tablet Local Operator Endpoints (Booth session + PIN authenticated) ---
   app.post('/api/admin/verify-pin', requireBoothOrAdminAuth, (req, res) => {
     if (isAuthRateLimited(req)) {
@@ -1762,17 +2466,22 @@ async function startServer() {
     const initialStatus: SessionStatus =
       store.settings.privateMode || forceFree ? 'capturing' : 'awaiting_payment';
 
+    const boothId = req.body?.boothId ? sanitizeBoothId(req.body.boothId) : liveTelemetry.boothId || 'booth-1';
     const session: KioskSession = {
       id,
       format,
       quantity,
       style,
       priceInr,
+      originalPriceInr: priceInr,
+      discountInr: 0,
       sheetsCount,
+      boothId,
       status: initialStatus,
       retakeUsed: false,
       galleryToken,
       hasImage: false,
+      hasBoomerang: false,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
       expiresAt: expiresAt.toISOString(),
@@ -1780,7 +2489,7 @@ async function startServer() {
         {
           id: crypto.randomUUID(),
           type: 'session_created',
-          payload: { format, quantity, style, priceInr, privateMode: store.settings.privateMode || forceFree },
+          payload: { format, quantity, style, priceInr, boothId, privateMode: store.settings.privateMode || forceFree },
           createdAt: now.toISOString(),
         },
       ],
@@ -2504,7 +3213,27 @@ async function startServer() {
       }
     }
 
+    // Save optional animated Boomerang GIF
+    let hasBoomerang = false;
+    const rawBoomerang = typeof req.body?.boomerangGif === 'string' ? req.body.boomerangGif : '';
+    const gifMatch = /^data:image\/gif;base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawBoomerang);
+    if (gifMatch) {
+      const gifPath = resolveBoomerangPath(session.galleryToken);
+      if (gifPath) {
+        try {
+          const gifBuf = Buffer.from(gifMatch[1], 'base64');
+          if (gifBuf.length > 0 && gifBuf.length <= 8 * 1024 * 1024) {
+            fs.writeFileSync(gifPath, gifBuf);
+            hasBoomerang = true;
+          }
+        } catch {
+          hasBoomerang = false;
+        }
+      }
+    }
+
     session.hasImage = true;
+    session.hasBoomerang = hasBoomerang;
     session.btsCount = savedBtsCount;
     session.status = 'printed';
     session.updatedAt = new Date().toISOString();
@@ -2515,6 +3244,7 @@ async function startServer() {
         sheetsCount: session.sheetsCount,
         bytes: buffer.length,
         btsCount: savedBtsCount,
+        hasBoomerang,
       },
       createdAt: session.updatedAt,
     });
@@ -2527,7 +3257,7 @@ async function startServer() {
 
     pushActivity(
       'print_completed',
-      `Completed ${session.format} print (${session.sheetsCount} sheet${session.sheetsCount > 1 ? 's' : ''}${savedBtsCount > 0 ? `, ${savedBtsCount} BTS` : ''})`,
+      `Completed ${session.format} print (${session.sheetsCount} sheet${session.sheetsCount > 1 ? 's' : ''}${savedBtsCount > 0 ? `, ${savedBtsCount} BTS` : ''}${hasBoomerang ? ' + GIF' : ''})`,
       session.id
     );
     broadcastSse(adminSseClients, 'session_update', session);
@@ -2543,6 +3273,8 @@ async function startServer() {
       token: session.galleryToken,
       galleryUrl: `${baseUrl}/g/${session.galleryToken}`,
       imageUrl: `/api/gallery/${session.galleryToken}/image`,
+      hasBoomerang,
+      boomerangUrl: hasBoomerang ? `/api/gallery/${session.galleryToken}/boomerang` : null,
       btsCount: savedBtsCount,
       btsUrls: savedBtsUrls,
       session,
@@ -2734,6 +3466,8 @@ async function startServer() {
     }
     const expired = new Date(session.expiresAt).getTime() <= Date.now();
     const btsFiles = !expired ? findBtsFiles(session.galleryToken) : [];
+    const gifPath = !expired ? resolveBoomerangPath(session.galleryToken) : null;
+    const hasBoomerang = Boolean(gifPath && fs.existsSync(gifPath));
     res.json({
       token: session.galleryToken,
       ready: session.hasImage && !expired,
@@ -2744,6 +3478,8 @@ async function startServer() {
       expiresAt: session.expiresAt,
       brandName: store.settings.brandName,
       imageUrl: `/api/gallery/${session.galleryToken}/image`,
+      hasBoomerang,
+      boomerangUrl: hasBoomerang ? `/api/gallery/${session.galleryToken}/boomerang` : null,
       btsCount: btsFiles.length,
       btsUrls: btsFiles.map((f) => `/api/gallery/${session.galleryToken}/bts/${f.index}`),
     });
@@ -2796,6 +3532,28 @@ async function startServer() {
       );
     }
     fs.createReadStream(found.filePath).pipe(res);
+  });
+
+  app.get('/api/gallery/:token/boomerang', (req, res) => {
+    purgeExpiredImagesAndOrders();
+    const session = store.sessions.find((s) => s.galleryToken === req.params.token);
+    if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
+      res.status(404).send('Boomerang not ready or expired');
+      return;
+    }
+    const gifPath = resolveBoomerangPath(session.galleryToken);
+    if (!gifPath || !fs.existsSync(gifPath)) {
+      res.status(404).send('Boomerang GIF not found');
+      return;
+    }
+    res.setHeader('Content-Type', 'image/gif');
+    if (req.query.download === '1') {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="click-madi-${session.galleryToken}-boomerang.gif"`
+      );
+    }
+    fs.createReadStream(gifPath).pipe(res);
   });
 
   // Mobile QR landing page
@@ -2866,6 +3624,24 @@ async function startServer() {
       return;
     }
 
+    const gifPath = resolveBoomerangPath(token);
+    const hasBoomerang = Boolean(gifPath && fs.existsSync(gifPath));
+    const boomerangUrl = `/api/gallery/${encodeURIComponent(token)}/boomerang`;
+    const boomerangDlUrl = `${boomerangUrl}?download=1`;
+
+    const boomerangHtml = hasBoomerang
+      ? `
+    <section class="bts-section">
+      <div class="section-head">
+        <h2>Animated Boomerang GIF</h2>
+        <a class="btn-mini" href="${escapeHtml(boomerangDlUrl)}" download="click-madi-${escapeHtml(token)}-boomerang.gif">Save GIF</a>
+      </div>
+      <div class="frame">
+        <img src="${escapeHtml(boomerangUrl)}" alt="Animated Boomerang GIF" />
+      </div>
+    </section>`
+      : '';
+
     const btsGridHtml =
       btsUrls.length > 0
         ? `
@@ -2890,6 +3666,9 @@ async function startServer() {
 
     const allDownloadItems = [
       { url: downloadUrl, filename: `click-madi-${token}-print.png` },
+      ...(hasBoomerang
+        ? [{ url: boomerangDlUrl, filename: `click-madi-${token}-boomerang.gif` }]
+        : []),
       ...btsUrls.map((b) => ({ url: b.downloadUrl, filename: b.filename })),
     ];
 
@@ -2940,6 +3719,7 @@ async function startServer() {
       <a class="btn" href="${downloadUrl}" download="click-madi-${escapeHtml(token)}.png">Download Printed Photo</a>
       <button id="shareBtn" class="btn btn-secondary" type="button">Share Photo</button>
     </div>
+    ${boomerangHtml}
     ${btsGridHtml}
     <p id="shareHint" class="note">Long-press any photo above to save directly to your camera roll. Link expires in ${store.settings.galleryRetentionHours} hours.</p>
   </div>
@@ -3026,7 +3806,332 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = http.createServer(app);
+
+  // --- Real-time Binary WebSocket Live Video Relay (/ws/live-video) ---
+  type LiveVideoQuality = 'saver' | 'smooth' | 'hd';
+  type LiveVideoSource = 'idle' | 'live' | 'simulated' | 'error';
+
+  const ALLOWED_VIDEO_QUALITIES = new Set<LiveVideoQuality>(['saver', 'smooth', 'hd']);
+  const ALLOWED_VIDEO_SOURCES = new Set<LiveVideoSource>(['idle', 'live', 'simulated', 'error']);
+  const ALLOWED_VIDEO_CONTROLS = new Set([
+    'set_quality',
+    'flip_camera',
+    'toggle_fill_light',
+    'toggle_mirror',
+    'request_keyframe',
+  ]);
+  const ADMIN_MAX_BUFFERED_BYTES = 512 * 1024;
+
+  const parseRawCookies = (cookieHeader?: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!cookieHeader) return out;
+    for (const pair of cookieHeader.split(';')) {
+      const idx = pair.indexOf('=');
+      if (idx <= 0) continue;
+      const k = pair.slice(0, idx).trim();
+      const v = pair.slice(idx + 1).trim();
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  let boothVideoSocket: (WebSocket & { isAlive?: boolean }) | null = null;
+  const adminVideoSockets = new Set<WebSocket & { isAlive?: boolean }>();
+
+  const liveVideoState: {
+    source: LiveVideoSource;
+    width: number;
+    height: number;
+    quality: LiveVideoQuality;
+    facing: 'user' | 'environment';
+    error: string | null;
+  } = {
+    source: 'idle',
+    width: 640,
+    height: 480,
+    quality: 'smooth',
+    facing: store.settings.cameraFacing === 'environment' ? 'environment' : 'user',
+    error: null,
+  };
+
+  const broadcastVideoStatus = () => {
+    const payload = JSON.stringify({
+      type: 'status',
+      boothOnline: Boolean(boothVideoSocket && boothVideoSocket.readyState === WebSocket.OPEN),
+      viewerCount: adminVideoSockets.size,
+      source: liveVideoState.source,
+      width: liveVideoState.width,
+      height: liveVideoState.height,
+      quality: liveVideoState.quality,
+      facing: liveVideoState.facing,
+      error: liveVideoState.error,
+    });
+    for (const client of adminVideoSockets) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.send(payload);
+        } catch {
+          // ignore send errors
+        }
+      }
+    }
+  };
+
+  const notifyBoothViewerCount = () => {
+    if (boothVideoSocket && boothVideoSocket.readyState === WebSocket.OPEN) {
+      try {
+        boothVideoSocket.send(
+          JSON.stringify({ type: 'viewer_count', count: adminVideoSockets.size })
+        );
+      } catch {
+        // ignore send errors
+      }
+    }
+  };
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+
+  server.on('upgrade', (req, socket, head) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (parsedUrl.pathname !== '/ws/live-video') {
+      return;
+    }
+
+    const role = parsedUrl.searchParams.get('role');
+    const queryToken = parsedUrl.searchParams.get('token') || '';
+    const cookies = parseRawCookies(req.headers.cookie);
+
+    const hasValidAdmin =
+      (queryToken && verifyAdminToken(queryToken)) ||
+      (cookies[ADMIN_COOKIE_NAME] && verifyAdminToken(cookies[ADMIN_COOKIE_NAME]));
+    const hasValidBooth =
+      cookies[BOOTH_COOKIE_NAME] && verifyBoothCookieToken(cookies[BOOTH_COOKIE_NAME]);
+
+    const authorized =
+      (role === 'admin' && hasValidAdmin) ||
+      (role === 'booth' && (hasValidBooth || hasValidAdmin));
+
+    if (!authorized) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const aliveWs = ws as WebSocket & { isAlive?: boolean };
+      aliveWs.isAlive = true;
+      aliveWs.on('pong', () => {
+        aliveWs.isAlive = true;
+      });
+
+      if (role === 'booth') {
+        if (boothVideoSocket && boothVideoSocket !== aliveWs) {
+          try {
+            boothVideoSocket.close(1000, 'Replaced by newer booth connection');
+          } catch {
+            // ignore
+          }
+        }
+        boothVideoSocket = aliveWs;
+        notifyBoothViewerCount();
+        // Push active quality preset so booth matches current admin preference
+        try {
+          aliveWs.send(
+            JSON.stringify({
+              type: 'control',
+              action: 'set_quality',
+              quality: liveVideoState.quality,
+            })
+          );
+        } catch {
+          // ignore
+        }
+        broadcastVideoStatus();
+
+        aliveWs.on('message', (data, isBinary) => {
+          if (isBinary) {
+            if (adminVideoSockets.size === 0) return;
+            for (const viewer of adminVideoSockets) {
+              if (
+                viewer.readyState === WebSocket.OPEN &&
+                viewer.bufferedAmount < ADMIN_MAX_BUFFERED_BYTES
+              ) {
+                try {
+                  viewer.send(data, { binary: true });
+                } catch {
+                  // ignore individual slow viewer errors
+                }
+              }
+            }
+            return;
+          }
+
+          try {
+            const parsed = JSON.parse(data.toString('utf-8')) as {
+              type?: string;
+              source?: LiveVideoSource;
+              width?: number;
+              height?: number;
+              quality?: LiveVideoQuality;
+              facing?: 'user' | 'environment';
+              error?: string | null;
+            };
+            if (parsed.type === 'meta') {
+              if (parsed.source && ALLOWED_VIDEO_SOURCES.has(parsed.source)) {
+                liveVideoState.source = parsed.source;
+              }
+              if (typeof parsed.width === 'number' && parsed.width > 0 && parsed.width <= 1920) {
+                liveVideoState.width = Math.round(parsed.width);
+              }
+              if (typeof parsed.height === 'number' && parsed.height > 0 && parsed.height <= 1440) {
+                liveVideoState.height = Math.round(parsed.height);
+              }
+              if (parsed.quality && ALLOWED_VIDEO_QUALITIES.has(parsed.quality)) {
+                liveVideoState.quality = parsed.quality;
+              }
+              if (parsed.facing === 'user' || parsed.facing === 'environment') {
+                liveVideoState.facing = parsed.facing;
+              }
+              liveVideoState.error =
+                typeof parsed.error === 'string' ? parsed.error.slice(0, 220) : null;
+              broadcastVideoStatus();
+            }
+          } catch {
+            // ignore malformed booth meta message
+          }
+        });
+
+        aliveWs.on('close', () => {
+          if (boothVideoSocket === aliveWs) {
+            boothVideoSocket = null;
+            liveVideoState.source = 'idle';
+            broadcastVideoStatus();
+          }
+        });
+
+        aliveWs.on('error', () => {
+          // close event handles cleanup
+        });
+      } else {
+        // Admin viewer socket
+        adminVideoSockets.add(aliveWs);
+        broadcastVideoStatus();
+        notifyBoothViewerCount();
+        if (boothVideoSocket && boothVideoSocket.readyState === WebSocket.OPEN) {
+          try {
+            boothVideoSocket.send(
+              JSON.stringify({ type: 'control', action: 'request_keyframe' })
+            );
+          } catch {
+            // ignore
+          }
+        }
+
+        aliveWs.on('message', (data, isBinary) => {
+          if (isBinary) return;
+          try {
+            const parsed = JSON.parse(data.toString('utf-8')) as {
+              type?: string;
+              action?: string;
+              quality?: LiveVideoQuality;
+            };
+            if (parsed.type !== 'control' || !parsed.action) return;
+            if (!ALLOWED_VIDEO_CONTROLS.has(parsed.action)) return;
+
+            const outbound: { type: 'control'; action: string; quality?: LiveVideoQuality } = {
+              type: 'control',
+              action: parsed.action,
+            };
+
+            if (parsed.action === 'set_quality') {
+              if (!parsed.quality || !ALLOWED_VIDEO_QUALITIES.has(parsed.quality)) return;
+              liveVideoState.quality = parsed.quality;
+              outbound.quality = parsed.quality;
+              broadcastVideoStatus();
+            }
+
+            if (boothVideoSocket && boothVideoSocket.readyState === WebSocket.OPEN) {
+              boothVideoSocket.send(JSON.stringify(outbound));
+            }
+          } catch {
+            // ignore malformed viewer message
+          }
+        });
+
+        aliveWs.on('close', () => {
+          adminVideoSockets.delete(aliveWs);
+          notifyBoothViewerCount();
+          broadcastVideoStatus();
+        });
+
+        aliveWs.on('error', () => {
+          adminVideoSockets.delete(aliveWs);
+        });
+      }
+    });
+  });
+
+  const wsHeartbeat = setInterval(() => {
+    if (boothVideoSocket) {
+      if (boothVideoSocket.isAlive === false) {
+        try {
+          boothVideoSocket.terminate();
+        } catch {
+          // ignore
+        }
+        boothVideoSocket = null;
+        liveVideoState.source = 'idle';
+        broadcastVideoStatus();
+      } else {
+        boothVideoSocket.isAlive = false;
+        try {
+          boothVideoSocket.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const viewer of adminVideoSockets) {
+      if (viewer.isAlive === false) {
+        adminVideoSockets.delete(viewer);
+        try {
+          viewer.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      viewer.isAlive = false;
+      try {
+        viewer.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 20000);
+
+  server.on('close', () => {
+    clearInterval(wsHeartbeat);
+    try {
+      wss.close();
+    } catch {
+      // ignore
+    }
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`Click Madi kiosk server running on http://0.0.0.0:${PORT}`);
   });
 }
@@ -3083,7 +4188,7 @@ function applySettingsPatch(
     Math.min(next.mediaCapacity, Number(next.mediaRemaining ?? store.settings.mediaRemaining))
   );
 
-  const allowedThemes = ['cream', 'obsidian', 'blush', 'sage'] as const;
+  const allowedThemes = ['cream', 'obsidian', 'blush', 'sage', 'gold', 'rose'] as const;
   if (!allowedThemes.includes(next.stripTheme)) {
     next.stripTheme = store.settings.stripTheme || 'cream';
   }
@@ -3092,6 +4197,24 @@ function applySettingsPatch(
       ? next.newspaperSubheadline.trim().slice(0, 140)
       : store.settings.newspaperSubheadline;
   next.studioFillLight = Boolean(next.studioFillLight);
+  next.voicePromptsEnabled =
+    typeof cleanPatch.voicePromptsEnabled === 'boolean'
+      ? cleanPatch.voicePromptsEnabled
+      : Boolean(store.settings.voicePromptsEnabled ?? true);
+  next.eventLogoEnabled =
+    typeof cleanPatch.eventLogoEnabled === 'boolean'
+      ? cleanPatch.eventLogoEnabled
+      : Boolean(store.settings.eventLogoEnabled);
+  next.lowPaperThreshold = Math.max(
+    1,
+    Math.min(500, Math.round(Number(next.lowPaperThreshold ?? store.settings.lowPaperThreshold) || 20))
+  );
+  next.gstPercent = Math.max(
+    0,
+    Math.min(50, Number(next.gstPercent ?? store.settings.gstPercent) || 0)
+  );
+  next.gstin =
+    typeof next.gstin === 'string' ? next.gstin.trim().toUpperCase().slice(0, 20) : store.settings.gstin || '';
   next.printerProfile =
     next.printerProfile === 'system_default' ? 'system_default' : 'canon_selphy_cp1500';
   next.selphyPrinterIp =

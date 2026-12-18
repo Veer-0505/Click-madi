@@ -196,6 +196,7 @@ export interface ComposeOptions {
   newspaperSubheadline?: string;
   newspaperSize: NewspaperSize;
   galleryUrl?: string;
+  eventLogoUrl?: string | null;
 }
 
 async function waitForFontsBriefly(): Promise<void> {
@@ -267,7 +268,73 @@ const STRIP_THEMES: Record<
     qrBg: '#FFFFFF',
     qrInk: '#18241A',
   },
+  gold: {
+    bg: '#FAF3E0',
+    cut: '#D9C38E',
+    slotBg: '#EFE3C2',
+    border: '#C5A059',
+    text: '#231A0B',
+    sub: '#6F5829',
+    qrBg: '#FFFFFF',
+    qrInk: '#231A0B',
+  },
+  rose: {
+    bg: '#F8EBEE',
+    cut: '#DCBAC4',
+    slotBg: '#EED8DE',
+    border: '#DCBAC4',
+    text: '#311920',
+    sub: '#7B4C59',
+    qrBg: '#FFFFFF',
+    qrInk: '#311920',
+  },
 };
+
+function drawLogoContain(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  x: number,
+  y: number,
+  maxW: number,
+  maxH: number,
+  align: 'left' | 'center' | 'right' = 'left'
+): number {
+  const iw = img.naturalWidth || img.width || 1;
+  const ih = img.naturalHeight || img.height || 1;
+  const ratio = Math.min(maxW / iw, maxH / ih);
+  const dw = Math.max(1, Math.round(iw * ratio));
+  const dh = Math.max(1, Math.round(ih * ratio));
+  let dx = x;
+  if (align === 'center') dx = x + (maxW - dw) / 2;
+  if (align === 'right') dx = x + (maxW - dw);
+  const dy = y + (maxH - dh) / 2;
+  ctx.drawImage(img, dx, dy, dw, dh);
+  return dw;
+}
+
+function drawStickersInRect(
+  ctx: CanvasRenderingContext2D,
+  stickers: PhotoEditAdjustments['stickers'],
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): void {
+  if (!stickers || stickers.length === 0) return;
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const baseSize = Math.max(26, Math.round(Math.min(w, h) * 0.14));
+  for (const sticker of stickers) {
+    if (!sticker?.symbol) continue;
+    const sx = x + Math.max(0.06, Math.min(0.94, sticker.x)) * w;
+    const sy = y + Math.max(0.06, Math.min(0.94, sticker.y)) * h;
+    const scale = Math.max(0.5, Math.min(2.2, sticker.scale || 1));
+    ctx.font = `${Math.round(baseSize * scale)}px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif`;
+    ctx.fillText(sticker.symbol, sx, sy);
+  }
+  ctx.restore();
+}
 
 async function composeStrips(opts: ComposeOptions): Promise<string> {
   // 4x6 inch sheet at 300 DPI = 1800 x 1200 px (two 2x6 vertical strips side by side)
@@ -311,6 +378,15 @@ async function composeStrips(opts: ComposeOptions): Promise<string> {
     }
   }
 
+  let eventLogoImg: HTMLImageElement | null = null;
+  if (opts.eventLogoUrl) {
+    try {
+      eventLogoImg = await loadImage(opts.eventLogoUrl);
+    } catch {
+      eventLogoImg = null;
+    }
+  }
+
   const dateStr = new Date().toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',
@@ -318,13 +394,14 @@ async function composeStrips(opts: ComposeOptions): Promise<string> {
   });
 
   const zoom = opts.edits?.zoom ?? 1;
+  const customCaption = opts.edits?.caption?.trim() || '';
 
   for (let stripIdx = 0; stripIdx < 2; stripIdx++) {
     const stripX = stripIdx * 900;
     const padX = 56;
     const topPad = 44;
     const slotGap = 22;
-    const footerH = 124;
+    const footerH = 128;
     const slotW = 900 - padX * 2;
     const availableH = H - topPad - footerH - slotGap * 2;
     const slotH = Math.floor(availableH / 3);
@@ -344,16 +421,25 @@ async function composeStrips(opts: ComposeOptions): Promise<string> {
         drawCover(ctx, processedFrames[poseIndex], x, y, slotW, slotH, zoom);
       }
 
+      if (row === 2 || row === 0) {
+        drawStickersInRect(ctx, opts.edits?.stickers, x, y, slotW, slotH);
+      }
+
       ctx.strokeStyle = palette.border;
       ctx.lineWidth = 2;
       ctx.strokeRect(x, y, slotW, slotH);
     }
 
-    const footerTop = H - footerH + 14;
+    const footerTop = H - footerH + 12;
+    const headlineLine = (customCaption || opts.brandFooter).toUpperCase();
+    const subLine = customCaption
+      ? `${opts.brandFooter.toUpperCase()}  ·  ${dateStr}`
+      : `${dateStr}  ·  ${stripQrImg ? 'SCAN QR FOR DIGITAL COPY' : `STRIP ${stripIdx + 1} OF 2`}`;
+
     if (stripQrImg) {
       const qrSize = 84;
       const qrX = stripX + 900 - padX - qrSize;
-      const qrY = footerTop + 2;
+      const qrY = footerTop + 4;
       ctx.fillStyle = palette.qrBg;
       ctx.fillRect(qrX - 4, qrY - 4, qrSize + 8, qrSize + 8);
       ctx.strokeStyle = palette.border;
@@ -361,33 +447,34 @@ async function composeStrips(opts: ComposeOptions): Promise<string> {
       ctx.strokeRect(qrX - 4, qrY - 4, qrSize + 8, qrSize + 8);
       ctx.drawImage(stripQrImg, qrX, qrY, qrSize, qrSize);
 
+      let textStartX = stripX + padX;
+      let maxTextW = slotW - qrSize - 28;
+      if (eventLogoImg) {
+        const logoW = drawLogoContain(ctx, eventLogoImg, textStartX, footerTop + 10, 74, 68, 'left');
+        textStartX += logoW + 18;
+        maxTextW -= logoW + 18;
+      }
+
       ctx.fillStyle = palette.text;
       ctx.textAlign = 'left';
-      ctx.font = '700 30px "Fraunces", Georgia, serif';
-      ctx.fillText(
-        opts.brandFooter.toUpperCase(),
-        stripX + padX,
-        footerTop + 36,
-        slotW - qrSize - 28
-      );
+      ctx.font = '700 29px "Fraunces", Georgia, serif';
+      ctx.fillText(headlineLine, textStartX, footerTop + 38, Math.max(80, maxTextW));
+
+      ctx.fillStyle = palette.sub;
+      ctx.font = '500 16px "JetBrains Mono", monospace';
+      ctx.fillText(subLine, textStartX, footerTop + 72, Math.max(80, maxTextW));
+    } else {
+      if (eventLogoImg) {
+        drawLogoContain(ctx, eventLogoImg, stripX + padX, footerTop + 8, 72, 68, 'left');
+      }
+      ctx.fillStyle = palette.text;
+      ctx.textAlign = 'center';
+      ctx.font = '700 31px "Fraunces", Georgia, serif';
+      ctx.fillText(headlineLine, stripX + 450, footerTop + 36, slotW - (eventLogoImg ? 150 : 0));
 
       ctx.fillStyle = palette.sub;
       ctx.font = '500 17px "JetBrains Mono", monospace';
-      ctx.fillText(
-        `${dateStr}  ·  SCAN QR FOR DIGITAL COPY`,
-        stripX + padX,
-        footerTop + 70,
-        slotW - qrSize - 28
-      );
-    } else {
-      ctx.fillStyle = palette.text;
-      ctx.textAlign = 'center';
-      ctx.font = '700 32px "Fraunces", Georgia, serif';
-      ctx.fillText(opts.brandFooter.toUpperCase(), stripX + 450, footerTop + 34);
-
-      ctx.fillStyle = palette.sub;
-      ctx.font = '500 18px "JetBrains Mono", monospace';
-      ctx.fillText(`${dateStr}  ·  STRIP ${stripIdx + 1} OF 2`, stripX + 450, footerTop + 68);
+      ctx.fillText(subLine, stripX + 450, footerTop + 70, slotW - (eventLogoImg ? 150 : 0));
     }
   }
 
@@ -426,10 +513,32 @@ async function composeNewspaper(opts: ComposeOptions): Promise<string> {
     H - margin * 2 + 28 * scale
   );
 
+  if (opts.eventLogoUrl) {
+    try {
+      const eventLogoImg = await loadImage(opts.eventLogoUrl);
+      drawLogoContain(
+        ctx,
+        eventLogoImg,
+        margin,
+        margin + Math.round(6 * scale),
+        Math.round(86 * scale),
+        Math.round(86 * scale),
+        'left'
+      );
+    } catch {
+      // ignore logo load failures
+    }
+  }
+
   ctx.fillStyle = '#1C1914';
   ctx.textAlign = 'center';
   ctx.font = `800 ${Math.round(84 * scale)}px "Fraunces", Georgia, serif`;
-  ctx.fillText(opts.newspaperMasthead.toUpperCase(), W / 2, margin + Math.round(78 * scale), contentW);
+  ctx.fillText(
+    opts.newspaperMasthead.toUpperCase(),
+    W / 2,
+    margin + Math.round(78 * scale),
+    contentW - (opts.eventLogoUrl ? Math.round(180 * scale) : 0)
+  );
 
   const metaTop = margin + Math.round(108 * scale);
   ctx.strokeStyle = '#1C1914';
@@ -488,6 +597,8 @@ async function composeNewspaper(opts: ComposeOptions): Promise<string> {
     drawCover(ctx, hero, margin, photoTop, contentW, photoH, opts.edits?.zoom ?? 1);
   }
 
+  drawStickersInRect(ctx, opts.edits?.stickers, margin, photoTop, contentW, photoH);
+
   ctx.strokeStyle = '#1C1914';
   ctx.lineWidth = Math.round(3 * scale);
   ctx.strokeRect(margin, photoTop, contentW, photoH);
@@ -496,7 +607,15 @@ async function composeNewspaper(opts: ComposeOptions): Promise<string> {
   ctx.textAlign = 'left';
   ctx.font = `600 ${Math.round(19 * scale)}px "Plus Jakarta Sans", sans-serif`;
   ctx.fillStyle = '#4A4236';
-  ctx.fillText('FIG. 1 — FRONT PAGE STUDIO PORTRAIT ARCHIVE', margin, captionY);
+  const customCaption = opts.edits?.caption?.trim();
+  ctx.fillText(
+    customCaption
+      ? `FIG. 1 — ${customCaption.toUpperCase()}`
+      : 'FIG. 1 — FRONT PAGE STUDIO PORTRAIT ARCHIVE',
+    margin,
+    captionY,
+    contentW
+  );
 
   const colsTop = captionY + Math.round(38 * scale);
   const qrBoxSize = Math.round(250 * scale);
@@ -559,3 +678,111 @@ async function composeNewspaper(opts: ComposeOptions): Promise<string> {
 
   return canvas.toDataURL('image/png');
 }
+
+export function generateTestPrintCardDataUrl(
+  brandName: string,
+  printerLabel = '4×6 Dye-Sub Calibration'
+): string {
+  const W = 1800;
+  const H = 1200;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#FAF8F4';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.strokeStyle = '#181614';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(36, 36, W - 72, H - 72);
+
+  // Center cut guide
+  ctx.save();
+  ctx.strokeStyle = '#999080';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([12, 10]);
+  ctx.beginPath();
+  ctx.moveTo(W / 2, 56);
+  ctx.lineTo(W / 2, H - 56);
+  ctx.stroke();
+  ctx.restore();
+
+  // Corner registration targets
+  const corners: [number, number][] = [
+    [90, 90],
+    [W - 90, 90],
+    [90, H - 90],
+    [W - 90, H - 90],
+  ];
+  for (const [cx, cy] of corners) {
+    ctx.strokeStyle = '#181614';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 34, cy);
+    ctx.lineTo(cx + 34, cy);
+    ctx.moveTo(cx, cy - 34);
+    ctx.lineTo(cx, cy + 34);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#181614';
+  ctx.textAlign = 'center';
+  ctx.font = '800 68px "Fraunces", Georgia, serif';
+  ctx.fillText(brandName.toUpperCase(), W / 2, 230);
+
+  ctx.font = '600 32px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#554E43';
+  ctx.fillText('PRINTER TEST & CALIBRATION CARD', W / 2, 290);
+
+  const swatches = [
+    { label: 'CYAN', color: '#00AEEF' },
+    { label: 'MAGENTA', color: '#EC008C' },
+    { label: 'YELLOW', color: '#FFF200' },
+    { label: 'KEY / BLK', color: '#181614' },
+    { label: 'GOLD', color: '#C5A059' },
+    { label: 'ROSE', color: '#C88D9A' },
+  ];
+  const barW = 220;
+  const gap = 28;
+  const startX = (W - (swatches.length * barW + (swatches.length - 1) * gap)) / 2;
+  swatches.forEach((s, i) => {
+    const x = startX + i * (barW + gap);
+    ctx.fillStyle = s.color;
+    ctx.fillRect(x, 380, barW, 240);
+    ctx.strokeStyle = '#181614';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, 380, barW, 240);
+    ctx.fillStyle = '#181614';
+    ctx.font = '600 22px "JetBrains Mono", monospace';
+    ctx.fillText(s.label, x + barW / 2, 658);
+  });
+
+  // Grayscale step wedge
+  const steps = 10;
+  const stepW = 140;
+  const gsStartX = (W - steps * stepW) / 2;
+  for (let i = 0; i < steps; i++) {
+    const v = Math.round((i / (steps - 1)) * 255);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.fillRect(gsStartX + i * stepW, 730, stepW, 130);
+  }
+  ctx.strokeStyle = '#181614';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(gsStartX, 730, steps * stepW, 130);
+
+  ctx.fillStyle = '#181614';
+  ctx.font = '600 28px "JetBrains Mono", monospace';
+  ctx.fillText(printerLabel, W / 2, 955);
+
+  ctx.fillStyle = '#6B6459';
+  ctx.font = '500 24px "JetBrains Mono", monospace';
+  ctx.fillText(`PRINTED: ${new Date().toLocaleString('en-IN')}`, W / 2, 1005);
+  ctx.fillText('4×6 BORDERLESS · 300 DPI · OK', W / 2, 1050);
+
+  return canvas.toDataURL('image/png');
+}
+

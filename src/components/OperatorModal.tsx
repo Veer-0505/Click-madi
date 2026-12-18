@@ -102,6 +102,13 @@ export function OperatorModal({
         newspaper: String(config.prices.newspaper),
       });
       draftInitializedRef.current = true;
+    } else {
+      // Gateway changes save immediately, so always stay locked to the authoritative server gateway
+      setDraft((d) =>
+        d.paymentGateway === config.paymentGateway
+          ? d
+          : { ...d, paymentGateway: config.paymentGateway }
+      );
     }
   }, [config]);
 
@@ -197,8 +204,9 @@ export function OperatorModal({
         strip_18: parsePrice(priceInputs.strip_18, config.prices.strip_18),
         newspaper: parsePrice(priceInputs.newspaper, config.prices.newspaper),
       };
+      const { paymentGateway: _ignoreGw, ...restDraft } = draft;
       const payload: Partial<KioskSettings> = {
-        ...draft,
+        ...restDraft,
         prices: nextPrices,
       };
       if (newPin.trim().length >= 4) {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, RefreshCw, Sun, SwitchCamera, Zap } from 'lucide-react';
 import type { PhotoStyle } from '../lib/kioskTypes';
-import { playCountdownTick, playShutterSound } from '../lib/sound';
+import { playCountdownTick, playShutterSound, speakPrompt, stopSpeaking } from '../lib/sound';
 
 interface CameraCaptureProps {
   poseCount: number;
@@ -10,11 +10,18 @@ interface CameraCaptureProps {
   cameraFacing: 'user' | 'environment';
   simulatedCamera: boolean;
   soundEnabled: boolean;
+  voicePromptsEnabled?: boolean;
   photoStyle?: PhotoStyle;
   studioFillLight?: boolean;
   isRetake: boolean;
   snapTriggerSeq?: number;
   onLiveFrame?: (jpegDataUrl: string, cameraStatus: 'live' | 'simulated' | 'error') => void;
+  onVideoSourceChange?: (source: {
+    element: HTMLVideoElement | HTMLCanvasElement | null;
+    status: 'live' | 'simulated' | 'error' | 'idle';
+    facing: 'user' | 'environment';
+    mirror: boolean;
+  }) => void;
   onPoseProgress?: (poseIndex: number) => void;
   onComplete: (poses: string[]) => void;
   onCancel: () => void;
@@ -27,6 +34,7 @@ interface VideoDeviceItem {
 
 function describeCameraError(err: unknown): string {
   const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+  const detail = err instanceof Error && err.message && err.message !== 'Cancelled' ? err.message : '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
     return 'Camera permission was blocked. Allow camera access in your browser address bar, then tap Retry Camera.';
   }
@@ -39,7 +47,11 @@ function describeCameraError(err: unknown): string {
   if (name === 'OverconstrainedError') {
     return 'Selected camera could not start with the requested resolution. Tap Switch Camera or Retry Camera.';
   }
-  return 'Could not start the camera. Check browser camera permissions or tap Retry Camera.';
+  if (name === 'SecurityError') {
+    return 'Camera access is blocked by browser security settings (requires HTTPS or localhost).';
+  }
+  const suffix = name || detail ? ` (${[name, detail].filter(Boolean).join(': ')})` : '';
+  return `Could not start the camera${suffix}. Check browser camera permissions or tap Retry Camera.`;
 }
 
 export function CameraCapture({
@@ -49,11 +61,13 @@ export function CameraCapture({
   cameraFacing,
   simulatedCamera,
   soundEnabled,
+  voicePromptsEnabled = true,
   photoStyle = 'colour',
   studioFillLight = false,
   isRetake,
   snapTriggerSeq = 0,
   onLiveFrame,
+  onVideoSourceChange,
   onPoseProgress,
   onComplete,
   onCancel,
@@ -66,6 +80,7 @@ export function CameraCapture({
   const attemptIdRef = useRef(0);
   const onCompleteRef = useRef(onComplete);
   const onLiveFrameRef = useRef(onLiveFrame);
+  const onVideoSourceChangeRef = useRef(onVideoSourceChange);
   const onPoseProgressRef = useRef(onPoseProgress);
   const snapNowResolverRef = useRef<(() => void) | null>(null);
 
@@ -76,6 +91,10 @@ export function CameraCapture({
   useEffect(() => {
     onLiveFrameRef.current = onLiveFrame;
   }, [onLiveFrame]);
+
+  useEffect(() => {
+    onVideoSourceChangeRef.current = onVideoSourceChange;
+  }, [onVideoSourceChange]);
 
   useEffect(() => {
     onPoseProgressRef.current = onPoseProgress;
@@ -186,7 +205,13 @@ export function CameraCapture({
         } catch (err) {
           lastErr = err;
           const errName = err instanceof DOMException || err instanceof Error ? err.name : '';
-          if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          if (
+            errName === 'NotAllowedError' ||
+            errName === 'PermissionDeniedError' ||
+            errName === 'NotReadableError' ||
+            errName === 'TrackStartError' ||
+            errName === 'SecurityError'
+          ) {
             throw err;
           }
         }
@@ -231,19 +256,26 @@ export function CameraCapture({
         return;
       }
 
-      // Brief settle window so rapid remounts (e.g., Retake Once) allow the previous MediaStream track to release cleanly
-      await new Promise((r) => setTimeout(r, 180));
+      // Brief settle window so rapid remounts (e.g., standby monitor handoff or Retake) release the camera track cleanly
+      await new Promise((r) => setTimeout(r, 260));
       if (!mountedRef.current || attemptIdRef.current !== attemptId) return;
 
       let lastErr: unknown = null;
-      for (let retry = 0; retry < 3; retry++) {
+      for (let retry = 0; retry < 5; retry++) {
         try {
           const stream = await acquireStreamWithFallbacks(attemptId);
           streamRef.current = stream;
 
           const video = videoRef.current;
           if (video) {
+            video.muted = true;
+            video.autoplay = true;
+            video.playsInline = true;
+            video.setAttribute('playsinline', '');
+            video.setAttribute('autoplay', '');
             video.srcObject = stream;
+            void video.play().catch(() => {});
+
             await new Promise<void>((resolve) => {
               let settled = false;
               const done = () => {
@@ -261,7 +293,7 @@ export function CameraCapture({
               const dimPoller = setInterval(() => {
                 if (video.videoWidth > 0 && video.readyState >= 1) done();
               }, 80);
-              const timeout = setTimeout(done, 4000);
+              const timeout = setTimeout(done, 4500);
               if (video.readyState >= 1 && video.videoWidth > 0) {
                 done();
               } else {
@@ -284,9 +316,14 @@ export function CameraCapture({
         } catch (err) {
           if (!mountedRef.current || attemptIdRef.current !== attemptId) return;
           lastErr = err;
+          console.warn('[CameraCapture] init attempt failed:', err);
           const errName = err instanceof DOMException || err instanceof Error ? err.name : '';
-          if (errName === 'NotReadableError' || errName === 'TrackStartError' || errName === 'AbortError') {
-            await new Promise((r) => setTimeout(r, 450));
+          if (
+            errName === 'NotReadableError' ||
+            errName === 'TrackStartError' ||
+            errName === 'AbortError'
+          ) {
+            await new Promise((r) => setTimeout(r, 550));
             continue;
           }
           break;
@@ -470,15 +507,25 @@ export function CameraCapture({
         };
       });
 
+    const voiceOn = soundEnabled && voicePromptsEnabled;
+
     const runSequence = async () => {
       for (let i = 0; i < poseCount; i++) {
         if (cancelled) return;
+        if (i === 0) {
+          speakPrompt('Get ready!', voiceOn);
+          await waitInterruptible(450);
+          if (cancelled) return;
+        }
 
         let skipped = false;
         for (let sec = countdownSeconds; sec >= 1; sec--) {
           if (cancelled || skipped) break;
           setCountdown(sec);
           playCountdownTick(soundEnabled, sec === 1);
+          if (sec <= 3) {
+            speakPrompt(sec === 1 ? 'One, smile!' : String(sec), voiceOn);
+          }
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 920);
             snapNowResolverRef.current = () => {
@@ -518,54 +565,49 @@ export function CameraCapture({
     return () => {
       cancelled = true;
       snapNowResolverRef.current = null;
+      stopSpeaking();
     };
-  }, [cameraReady, started, poseCount, countdownSeconds, soundEnabled, grabFrameDataUrl]);
+  }, [cameraReady, started, poseCount, countdownSeconds, soundEnabled, voicePromptsEnabled, grabFrameDataUrl]);
 
-  // Emit lightweight 320x240 JPEG frame for remote live monitoring (immediate + every 1000ms)
+  // Share live <video> / <canvas> source directly with WebSocket LiveVideoPublisher for smooth real-time video
+  useEffect(() => {
+    if (!cameraReady) {
+      onVideoSourceChangeRef.current?.({
+        element: null,
+        status: cameraError ? 'error' : 'idle',
+        facing: activeFacing,
+        mirror: mirrorPreview,
+      });
+      return;
+    }
+    const element = localSimMode ? simCanvasRef.current : videoRef.current;
+    onVideoSourceChangeRef.current?.({
+      element,
+      status: localSimMode ? 'simulated' : 'live',
+      facing: activeFacing,
+      mirror: mirrorPreview,
+    });
+    return () => {
+      onVideoSourceChangeRef.current?.({
+        element: null,
+        status: 'idle',
+        facing: activeFacing,
+        mirror: mirrorPreview,
+      });
+    };
+  }, [activeFacing, cameraError, cameraReady, localSimMode, mirrorPreview]);
+
+  // Lightweight fallback HTTP status/thumbnail report (every 5s so it never competes with live WebSocket video)
   useEffect(() => {
     if (!cameraReady) return;
 
-    const pushFrame = () => {
+    const pushStatusFrame = () => {
       if (!onLiveFrameRef.current) return;
-      const thumb = document.createElement('canvas');
-      thumb.width = 320;
-      thumb.height = 240;
-      const ctx = thumb.getContext('2d');
-      if (!ctx) return;
-
-      if (!localSimMode && videoRef.current && videoRef.current.videoWidth > 0) {
-        const video = videoRef.current;
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        const targetRatio = thumb.width / thumb.height;
-        const videoRatio = vw / vh;
-        let sx = 0;
-        let sy = 0;
-        let sw = vw;
-        let sh = vh;
-        if (videoRatio > targetRatio) {
-          sw = vh * targetRatio;
-          sx = (vw - sw) / 2;
-        } else {
-          sh = vw / targetRatio;
-          sy = (vh - sh) / 2;
-        }
-        ctx.save();
-        if (mirrorPreview && activeFacing === 'user') {
-          ctx.translate(thumb.width, 0);
-          ctx.scale(-1, 1);
-        }
-        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, thumb.width, thumb.height);
-        ctx.restore();
-        onLiveFrameRef.current(thumb.toDataURL('image/jpeg', 0.55), 'live');
-      } else if (localSimMode && simCanvasRef.current) {
-        ctx.drawImage(simCanvasRef.current, 0, 0, thumb.width, thumb.height);
-        onLiveFrameRef.current(thumb.toDataURL('image/jpeg', 0.55), 'simulated');
-      }
+      onLiveFrameRef.current('', localSimMode ? 'simulated' : 'live');
     };
 
-    const initialTimer = setTimeout(pushFrame, 250);
-    const interval = setInterval(pushFrame, 1000);
+    const initialTimer = setTimeout(pushStatusFrame, 200);
+    const interval = setInterval(pushStatusFrame, 5000);
     return () => {
       clearTimeout(initialTimer);
       clearInterval(interval);

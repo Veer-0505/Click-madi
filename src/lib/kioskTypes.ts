@@ -36,6 +36,14 @@ export type PhotoFilterPreset =
   | 'vivid'
   | 'fade';
 
+export interface StickerItem {
+  id: string;
+  symbol: string;
+  x: number; // 0..1 relative to print canvas width
+  y: number; // 0..1 relative to print canvas height
+  scale?: number;
+}
+
 export interface PhotoEditAdjustments {
   filter: PhotoFilterPreset;
   brightness: number;
@@ -43,6 +51,8 @@ export interface PhotoEditAdjustments {
   saturation: number;
   warmth: number;
   zoom: number;
+  caption?: string;
+  stickers?: StickerItem[];
 }
 
 export const DEFAULT_PHOTO_EDITS: PhotoEditAdjustments = {
@@ -52,19 +62,75 @@ export const DEFAULT_PHOTO_EDITS: PhotoEditAdjustments = {
   saturation: 0,
   warmth: 0,
   zoom: 1,
+  caption: '',
+  stickers: [],
 };
 
 export type PrinterProfile = 'canon_selphy_cp1500' | 'system_default';
-export type StripTheme = 'cream' | 'obsidian' | 'blush' | 'sage';
+export type StripTheme = 'cream' | 'obsidian' | 'blush' | 'sage' | 'gold' | 'rose';
 export type NewspaperSize = '5x7' | '6x8';
 export type PaymentGatewayMode = 'mock' | 'upi_direct' | 'razorpay';
 export type PaymentStatus = 'pending' | 'paid' | 'expired' | 'failed' | 'needs_refund' | 'refunded';
+export type PaymentMethod = 'razorpay' | 'upi_direct' | 'mock' | 'cash' | 'coupon' | 'free';
 
 export interface PriceConfig {
   newspaper: number;
   strip_6: number;
   strip_12: number;
   strip_18: number;
+}
+
+export type CouponDiscountType = 'free' | 'percent' | 'flat';
+
+export interface CouponCode {
+  id: string;
+  code: string;
+  type: CouponDiscountType;
+  value: number; // percent (1..100) or flat INR amount
+  maxUses: number | null; // null = unlimited
+  usedCount: number;
+  active: boolean;
+  note?: string;
+  createdAt: string;
+}
+
+export interface PrintJobRecord {
+  id: string;
+  sessionId?: string;
+  galleryToken?: string;
+  format: PrintFormat;
+  copies: number;
+  mode: string;
+  status: 'queued' | 'sent' | 'failed';
+  error?: string;
+  createdAt: string;
+  boothId?: string;
+}
+
+export interface BoothDevice {
+  id: string;
+  label: string;
+  online: boolean;
+  lastSeen: string;
+  screen: KioskScreen;
+  appVersion?: string;
+}
+
+export interface AnalyticsReport {
+  last7Days: Array<{ date: string; label: string; revenueInr: number; prints: number }>;
+  formatSplit: {
+    strips: number;
+    newspaper: number;
+  };
+  peakHours: Array<{ hour: number; count: number }>;
+  methodBreakdown: Array<{ method: PaymentMethod; count: number; revenueInr: number }>;
+  gstSummary: {
+    grossInr: number;
+    taxableInr: number;
+    gstInr: number;
+    gstPercent: number;
+    gstin: string;
+  };
 }
 
 export interface KioskSettings {
@@ -83,13 +149,16 @@ export interface KioskSettings {
   stripTheme: StripTheme;
   brandName: string;
   brandFooter: string;
+  eventLogoEnabled?: boolean;
   newspaperMasthead: string;
   newspaperHeadline: string;
   newspaperSubheadline: string;
   soundEnabled: boolean;
+  voicePromptsEnabled: boolean;
   autoPrintDialog: boolean;
   printerProfile: PrinterProfile;
   selphyPrinterIp: string;
+  lowPaperThreshold: number;
   studioFillLight: boolean;
   mediaRemaining: number;
   mediaCapacity: number;
@@ -101,6 +170,8 @@ export interface KioskSettings {
   outOfServiceMessage: string;
   kioskLocked: boolean;
   announcement?: string;
+  gstPercent: number;
+  gstin: string;
 }
 
 export const DEFAULT_KIOSK_SETTINGS: KioskSettings = {
@@ -124,13 +195,16 @@ export const DEFAULT_KIOSK_SETTINGS: KioskSettings = {
   stripTheme: 'cream',
   brandName: 'Click Madi',
   brandFooter: 'CLICK MADI STUDIO',
+  eventLogoEnabled: false,
   newspaperMasthead: 'THE CLICK MADI CHRONICLE',
   newspaperHeadline: 'SPECIAL EDITION: STUDIO PORTRAIT',
   newspaperSubheadline: 'Captured live in the private studio booth — keepsake broadsheet front page.',
   soundEnabled: true,
+  voicePromptsEnabled: true,
   autoPrintDialog: true,
   printerProfile: 'canon_selphy_cp1500',
   selphyPrinterIp: '',
+  lowPaperThreshold: 20,
   studioFillLight: false,
   mediaRemaining: 200,
   mediaCapacity: 200,
@@ -142,6 +216,8 @@ export const DEFAULT_KIOSK_SETTINGS: KioskSettings = {
   outOfServiceMessage: 'Photo booth temporarily paused by operator. Back shortly.',
   kioskLocked: true,
   announcement: '',
+  gstPercent: 0,
+  gstin: '',
 };
 
 export interface SessionEvent {
@@ -155,9 +231,12 @@ export interface PaymentRecord {
   id: string;
   sessionId: string;
   gateway: PaymentGatewayMode;
+  paymentMethod?: PaymentMethod;
   orderId: string;
   gatewayPaymentId?: string;
   amountInr: number;
+  discountInr?: number;
+  couponCode?: string;
   status: PaymentStatus;
   qrPayload: string;
   qrImageUrl?: string;
@@ -174,12 +253,17 @@ export interface KioskSession {
   quantity: StripQuantity | 1;
   style: PhotoStyle;
   priceInr: number;
+  originalPriceInr?: number;
+  discountInr?: number;
+  couponCode?: string;
   sheetsCount: number;
   status: SessionStatus;
   retakeUsed: boolean;
   galleryToken: string;
   hasImage: boolean;
+  hasBoomerang?: boolean;
   btsCount?: number;
+  boothId?: string;
   paymentId?: string;
   createdAt: string;
   updatedAt: string;
@@ -191,11 +275,14 @@ export interface PublicKioskConfig extends Omit<KioskSettings, 'operatorPin'> {
   hasPin: boolean;
   razorpayConfigured: boolean;
   remoteWatchCamera?: boolean;
+  hasEventLogo?: boolean;
+  eventLogoUpdatedAt?: string | null;
 }
 
 export interface LiveKioskTelemetry {
   online: boolean;
   lastSeen: string;
+  boothId?: string;
   screen: KioskScreen;
   activeSessionId: string | null;
   pendingAmountInr?: number | null;
@@ -221,6 +308,7 @@ export type RemoteCommandType =
   | 'TRIGGER_RETAKE'
   | 'FORCE_PRINT'
   | 'REPRINT_SESSION'
+  | 'TEST_PRINT'
   | 'SET_OUT_OF_SERVICE'
   | 'SET_ANNOUNCEMENT'
   | 'TOGGLE_CAMERA_MONITOR'

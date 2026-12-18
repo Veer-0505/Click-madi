@@ -3,6 +3,8 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Banknote,
+  BarChart3,
   Bell,
   BellOff,
   Camera,
@@ -21,6 +23,7 @@ import {
   Megaphone,
   Monitor,
   PauseCircle,
+  Pencil,
   PlayCircle,
   Power,
   Printer,
@@ -31,14 +34,21 @@ import {
   ShieldCheck,
   Sun,
   SwitchCamera,
+  Tag,
   Trash2,
+  Upload,
   Video,
   Volume2,
   VolumeX,
+  Wifi,
   X,
   Zap,
 } from 'lucide-react';
 import type {
+  AnalyticsReport,
+  BoothDevice,
+  CouponCode,
+  CouponDiscountType,
   KioskScreen,
   KioskSession,
   KioskSettings,
@@ -47,12 +57,19 @@ import type {
   PaymentRecord,
   PhotoStyle,
   PrintFormat,
+  PrintJobRecord,
   PublicKioskConfig,
   RemoteCommandType,
   StripQuantity,
   StripTheme,
 } from '../lib/kioskTypes';
 import { playSuccessChime, playTapSound } from '../lib/sound';
+import {
+  buildLiveVideoWsUrl,
+  VIDEO_QUALITY_PRESETS,
+  type LiveVideoStatusMessage,
+  type VideoQualityPreset,
+} from '../lib/liveVideoClient';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface ActivityItem {
@@ -69,6 +86,10 @@ interface AdminOverview {
   sessions: KioskSession[];
   payments: PaymentRecord[];
   activity: ActivityItem[];
+  coupons?: CouponCode[];
+  printJobs?: PrintJobRecord[];
+  booths?: BoothDevice[];
+  analytics?: AnalyticsReport;
   summary: {
     totalSessions: number;
     todayCount: number;
@@ -81,7 +102,7 @@ interface AdminOverview {
   };
 }
 
-type AdminSection = 'monitor' | 'payments' | 'sessions' | 'settings';
+type AdminSection = 'monitor' | 'payments' | 'sessions' | 'analytics' | 'settings';
 
 const FLOW_STEPS: { id: KioskScreen; label: string }[] = [
   { id: 'ATTRACT', label: 'Start' },
@@ -190,6 +211,52 @@ export function RemoteAdminPortal() {
   const [feedbackIsError, setFeedbackIsError] = useState(false);
   const feedbackTimerRef = useRef<number | null>(null);
 
+  // Event branding logo upload state
+  const [logoUploading, setLogoUploading] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Promo codes / coupons state
+  const [couponCodeInput, setCouponCodeInput] = useState('');
+  const [couponTypeInput, setCouponTypeInput] = useState<CouponDiscountType>('percent');
+  const [couponValueInput, setCouponValueInput] = useState<number>(20);
+  const [couponMaxUsesInput, setCouponMaxUsesInput] = useState<string>('');
+  const [couponNoteInput, setCouponNoteInput] = useState('');
+  const [couponSaving, setCouponSaving] = useState(false);
+
+  // Printer safeguards state
+  const [printerCheckLoading, setPrinterCheckLoading] = useState(false);
+  const [printerCheckResult, setPrinterCheckResult] = useState<{
+    status: string;
+    message: string;
+    checkedAt?: string;
+  } | null>(null);
+
+  // Multi-booth targeting & rename state
+  const [selectedBoothId, setSelectedBoothId] = useState<string | null>(null);
+  const [editingBoothId, setEditingBoothId] = useState<string | null>(null);
+  const [boothLabelInput, setBoothLabelInput] = useState('');
+
+  // Real-time binary WebSocket live video viewer state
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fullscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveVideoWsRef = useRef<WebSocket | null>(null);
+  const videoPausedRef = useRef(false);
+  const videoStatsRef = useRef({ frames: 0, bytes: 0, lastReport: performance.now(), lastFrameAt: 0 });
+  const decodingRef = useRef(false);
+  const [liveVideoConnected, setLiveVideoConnected] = useState(false);
+  const [liveVideoActive, setLiveVideoActive] = useState(false);
+  const [liveVideoPaused, setLiveVideoPaused] = useState(false);
+  const [liveVideoFullscreen, setLiveVideoFullscreen] = useState(false);
+  const [liveVideoQuality, setLiveVideoQuality] = useState<VideoQualityPreset>('smooth');
+  const [liveVideoFps, setLiveVideoFps] = useState(0);
+  const [liveVideoKbps, setLiveVideoKbps] = useState(0);
+  const [liveVideoResolution, setLiveVideoResolution] = useState<{ w: number; h: number }>({
+    w: 640,
+    h: 480,
+  });
+  const [liveVideoStatus, setLiveVideoStatus] = useState<LiveVideoStatusMessage | null>(null);
+  const [videoReconnectNonce, setVideoReconnectNonce] = useState(0);
+
   const showToast = useCallback((message: string, isError = false, durationMs = 3500) => {
     setFeedbackIsError(isError);
     setCommandFeedback(message);
@@ -277,6 +344,13 @@ export function RemoteAdminPortal() {
             setDraft(data.config);
             draftInitializedRef.current = true;
             draftDirtyRef.current = false;
+          } else {
+            // Gateway switches persist immediately; always reflect authoritative server gateway
+            setDraft((prev) =>
+              prev.paymentGateway === data.config.paymentGateway
+                ? prev
+                : { ...prev, paymentGateway: data.config.paymentGateway }
+            );
           }
         }
       } catch {
@@ -414,6 +488,230 @@ export function RemoteAdminPortal() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [getAdminHeaders, handleSessionExpired, isSignedIn, loadOverview]);
+
+  useEffect(() => {
+    videoPausedRef.current = liveVideoPaused;
+  }, [liveVideoPaused]);
+
+  // Real-time binary WebSocket live video viewer (15-20+ FPS smooth canvas decoding)
+  useEffect(() => {
+    if (!isSignedIn || section !== 'monitor') {
+      setLiveVideoConnected(false);
+      setLiveVideoActive(false);
+      return;
+    }
+
+    let active = true;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const drawToCanvas = (canvas: HTMLCanvasElement | null, bitmap: ImageBitmap | HTMLImageElement, w: number, h: number) => {
+      if (!canvas) return;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (ctx) {
+        ctx.drawImage(bitmap, 0, 0, w, h);
+      }
+    };
+
+    const statsTimer = window.setInterval(() => {
+      const now = performance.now();
+      const s = videoStatsRef.current;
+      const elapsedSec = Math.max(0.001, (now - s.lastReport) / 1000);
+      setLiveVideoFps(Math.round(s.frames / elapsedSec));
+      setLiveVideoKbps(Math.round(s.bytes / 1024 / elapsedSec));
+      s.frames = 0;
+      s.bytes = 0;
+      s.lastReport = now;
+      if (s.lastFrameAt > 0 && now - s.lastFrameAt > 2600) {
+        setLiveVideoActive(false);
+      }
+    }, 1000);
+
+    const connectWs = () => {
+      if (!active) return;
+      try {
+        const ws = new WebSocket(buildLiveVideoWsUrl('admin', token));
+        ws.binaryType = 'arraybuffer';
+        liveVideoWsRef.current = ws;
+
+        ws.onopen = () => {
+          if (!active) {
+            ws.close();
+            return;
+          }
+          attempt = 0;
+          setLiveVideoConnected(true);
+        };
+
+        ws.onmessage = (event) => {
+          if (!active) return;
+          if (typeof event.data === 'string') {
+            try {
+              const parsed = JSON.parse(event.data) as LiveVideoStatusMessage;
+              if (parsed.type === 'status') {
+                setLiveVideoStatus(parsed);
+                if (parsed.quality && parsed.quality in VIDEO_QUALITY_PRESETS) {
+                  setLiveVideoQuality(parsed.quality);
+                }
+                if (parsed.source === 'idle' || !parsed.boothOnline) {
+                  setLiveVideoActive(false);
+                }
+              }
+            } catch {
+              // ignore malformed status payload
+            }
+            return;
+          }
+
+          if (videoPausedRef.current) return;
+          const buf = event.data as ArrayBuffer;
+          videoStatsRef.current.bytes += buf.byteLength;
+          videoStatsRef.current.lastFrameAt = performance.now();
+
+          if (decodingRef.current) return;
+          decodingRef.current = true;
+          const blob = new Blob([buf], { type: 'image/jpeg' });
+
+          if (typeof createImageBitmap === 'function') {
+            createImageBitmap(blob)
+              .then((bitmap) => {
+                if (!active) {
+                  bitmap.close();
+                  return;
+                }
+                const w = bitmap.width;
+                const h = bitmap.height;
+                drawToCanvas(liveCanvasRef.current, bitmap, w, h);
+                drawToCanvas(fullscreenCanvasRef.current, bitmap, w, h);
+                bitmap.close();
+                videoStatsRef.current.frames += 1;
+                setLiveVideoActive(true);
+                setLiveVideoResolution((prev) =>
+                  prev.w === w && prev.h === h ? prev : { w, h }
+                );
+              })
+              .catch(() => {
+                // skip corrupted frame
+              })
+              .finally(() => {
+                decodingRef.current = false;
+              });
+          } else {
+            const url = URL.createObjectURL(blob);
+            const img = new Image();
+            img.onload = () => {
+              if (active) {
+                const w = img.naturalWidth;
+                const h = img.naturalHeight;
+                drawToCanvas(liveCanvasRef.current, img, w, h);
+                drawToCanvas(fullscreenCanvasRef.current, img, w, h);
+                videoStatsRef.current.frames += 1;
+                setLiveVideoActive(true);
+                setLiveVideoResolution((prev) =>
+                  prev.w === w && prev.h === h ? prev : { w, h }
+                );
+              }
+              URL.revokeObjectURL(url);
+              decodingRef.current = false;
+            };
+            img.onerror = () => {
+              URL.revokeObjectURL(url);
+              decodingRef.current = false;
+            };
+            img.src = url;
+          }
+        };
+
+        ws.onclose = () => {
+          if (liveVideoWsRef.current === ws) liveVideoWsRef.current = null;
+          if (active) {
+            setLiveVideoConnected(false);
+            setLiveVideoActive(false);
+            const delay = Math.min(4000, 800 * Math.pow(1.4, attempt++));
+            reconnectTimer = setTimeout(connectWs, delay);
+          }
+        };
+
+        ws.onerror = () => {
+          // onclose reconnects cleanly
+        };
+      } catch {
+        if (active) {
+          setLiveVideoConnected(false);
+          reconnectTimer = setTimeout(connectWs, 1500);
+        }
+      }
+    };
+
+    connectWs();
+
+    return () => {
+      active = false;
+      window.clearInterval(statsTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (liveVideoWsRef.current) {
+        try {
+          liveVideoWsRef.current.close();
+        } catch {
+          // ignore
+        }
+        liveVideoWsRef.current = null;
+      }
+      setLiveVideoConnected(false);
+      setLiveVideoActive(false);
+    };
+  }, [isSignedIn, section, token, videoReconnectNonce]);
+
+  const sendLiveVideoControl = useCallback(
+    (
+      action: 'set_quality' | 'flip_camera' | 'toggle_fill_light' | 'toggle_mirror' | 'request_keyframe',
+      quality?: VideoQualityPreset
+    ) => {
+      const ws = liveVideoWsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'control', action, quality }));
+        } catch {
+          // ignore send errors
+        }
+      }
+    },
+    []
+  );
+
+  const handleSelectVideoQuality = useCallback(
+    (preset: VideoQualityPreset) => {
+      setLiveVideoQuality(preset);
+      sendLiveVideoControl('set_quality', preset);
+      showToast(`Live video quality: ${VIDEO_QUALITY_PRESETS[preset].label}`);
+    },
+    [sendLiveVideoControl, showToast]
+  );
+
+  const handleCaptureSnapshot = useCallback(() => {
+    const canvas = liveVideoFullscreen ? fullscreenCanvasRef.current : liveCanvasRef.current;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) {
+      showToast('No live video frame available to capture yet.', true);
+      return;
+    }
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      a.download = `click-madi-live-${stamp}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showToast('Live camera snapshot downloaded');
+    } catch {
+      showToast('Failed to capture snapshot.', true);
+    }
+  }, [liveVideoFullscreen, showToast]);
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -587,7 +885,6 @@ export function RemoteAdminPortal() {
       scope === 'gateway'
         ? {
             privateMode: draft.privateMode,
-            paymentGateway: draft.paymentGateway,
             upiVpa: draft.upiVpa,
             prices: draft.prices,
           }
@@ -612,6 +909,11 @@ export function RemoteAdminPortal() {
             studioFillLight: draft.studioFillLight,
             simulatedCamera: draft.simulatedCamera,
             soundEnabled: draft.soundEnabled,
+            voicePromptsEnabled: draft.voicePromptsEnabled,
+            eventLogoEnabled: draft.eventLogoEnabled,
+            lowPaperThreshold: draft.lowPaperThreshold,
+            gstPercent: draft.gstPercent,
+            gstin: draft.gstin,
             outOfServiceMessage: draft.outOfServiceMessage,
           };
     await pushConfigPatch(settingsPatch, 'Saved and synced to booth', true);
@@ -781,10 +1083,322 @@ export function RemoteAdminPortal() {
     }
   };
 
+  const handleUploadEventLogo = async (file: File) => {
+    if (!isSignedIn) return;
+    if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type)) {
+      showToast('Please select a PNG, JPG, or WebP logo image.', true, 4000);
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('Logo image must be under 2 MB.', true, 4000);
+      return;
+    }
+    setLogoUploading(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read file'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/admin/event-logo', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ dataUrl }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        config?: PublicKioskConfig;
+        error?: string;
+      };
+      if (res.ok && data.config) {
+        setOverview((prev) => (prev ? { ...prev, config: data.config! } : prev));
+        setDraft((prev) => ({ ...prev, eventLogoEnabled: true }));
+        showToast('Event logo uploaded and enabled on booth.');
+      } else {
+        showToast(data.error || 'Failed to upload event logo.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not upload event logo.', true, 4500);
+    } finally {
+      setLogoUploading(false);
+      if (logoInputRef.current) logoInputRef.current.value = '';
+    }
+  };
+
+  const handleRemoveEventLogo = async () => {
+    if (!isSignedIn) return;
+    setLogoUploading(true);
+    try {
+      const res = await fetch('/api/admin/event-logo', {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        config?: PublicKioskConfig;
+        error?: string;
+      };
+      if (res.ok && data.config) {
+        setOverview((prev) => (prev ? { ...prev, config: data.config! } : prev));
+        setDraft((prev) => ({ ...prev, eventLogoEnabled: false }));
+        showToast('Event logo removed.');
+      } else {
+        showToast(data.error || 'Failed to remove event logo.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not remove event logo.', true, 4500);
+    } finally {
+      setLogoUploading(false);
+    }
+  };
+
+  const handleCreateCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSignedIn || couponSaving) return;
+    const code = couponCodeInput.trim().toUpperCase();
+    if (code.length < 3) {
+      showToast('Promo code must be at least 3 characters.', true, 3500);
+      return;
+    }
+    setCouponSaving(true);
+    try {
+      const maxUsesParsed = couponMaxUsesInput.trim() ? Number(couponMaxUsesInput) : null;
+      const res = await fetch('/api/admin/coupons', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          code,
+          type: couponTypeInput,
+          value: couponTypeInput === 'free' ? 100 : couponValueInput,
+          maxUses:
+            maxUsesParsed && Number.isFinite(maxUsesParsed) && maxUsesParsed > 0
+              ? Math.round(maxUsesParsed)
+              : null,
+          note: couponNoteInput.trim() || undefined,
+          active: true,
+        }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        coupons?: CouponCode[];
+        error?: string;
+      };
+      if (res.ok && data.coupons) {
+        setOverview((prev) => (prev ? { ...prev, coupons: data.coupons } : prev));
+        setCouponCodeInput('');
+        setCouponMaxUsesInput('');
+        setCouponNoteInput('');
+        showToast(`Created promo code ${code}.`);
+      } else {
+        showToast(data.error || 'Could not create promo code.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not create promo code.', true, 4500);
+    } finally {
+      setCouponSaving(false);
+    }
+  };
+
+  const handleToggleCoupon = async (coupon: CouponCode) => {
+    if (!isSignedIn) return;
+    try {
+      const res = await fetch(`/api/admin/coupons/${encodeURIComponent(coupon.id)}`, {
+        method: 'PATCH',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ active: !coupon.active }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        coupons?: CouponCode[];
+        error?: string;
+      };
+      if (res.ok && data.coupons) {
+        setOverview((prev) => (prev ? { ...prev, coupons: data.coupons } : prev));
+        showToast(`${coupon.code} ${coupon.active ? 'paused' : 'activated'}.`);
+      } else {
+        showToast(data.error || 'Could not update promo code.', true, 4000);
+      }
+    } catch {
+      showToast('Network error — could not update promo code.', true, 4000);
+    }
+  };
+
+  const handleDeleteCoupon = async (coupon: CouponCode) => {
+    if (!isSignedIn) return;
+    try {
+      const res = await fetch(`/api/admin/coupons/${encodeURIComponent(coupon.id)}`, {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        coupons?: CouponCode[];
+        error?: string;
+      };
+      if (res.ok && data.coupons) {
+        setOverview((prev) => (prev ? { ...prev, coupons: data.coupons } : prev));
+        showToast(`Deleted promo code ${coupon.code}.`);
+      } else {
+        showToast(data.error || 'Could not delete promo code.', true, 4000);
+      }
+    } catch {
+      showToast('Network error — could not delete promo code.', true, 4000);
+    }
+  };
+
+  const handleCashApprove = async (opts: { paymentId?: string; sessionId?: string }) => {
+    if (!isSignedIn) return;
+    try {
+      const res = await fetch('/api/admin/payments/cash-approve', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify(opts),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast('Cash payment logged & session unlocked.');
+        void loadOverview();
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Could not log cash payment.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not log cash payment.', true, 4500);
+    }
+  };
+
+  const handleCheckPrinterStatus = async () => {
+    if (!isSignedIn || printerCheckLoading) return;
+    setPrinterCheckLoading(true);
+    try {
+      const res = await fetch('/api/admin/printer-status', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ ip: draft.selphyPrinterIp || config?.selphyPrinterIp || '' }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        status?: string;
+        message?: string;
+        checkedAt?: string;
+      };
+      setPrinterCheckResult({
+        status: data.status || (res.ok ? 'ok' : 'error'),
+        message: data.message || (res.ok ? 'Printer status checked.' : 'Printer check failed.'),
+        checkedAt: data.checkedAt,
+      });
+    } catch {
+      setPrinterCheckResult({
+        status: 'error',
+        message: 'Could not reach server to check printer.',
+      });
+    } finally {
+      setPrinterCheckLoading(false);
+    }
+  };
+
+  const handleRetryPrintJob = async (jobId: string) => {
+    if (!isSignedIn) return;
+    try {
+      const res = await fetch(`/api/admin/print-jobs/${encodeURIComponent(jobId)}/retry`, {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast('Print job sent back to booth queue.');
+        void loadOverview();
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to retry print job.', true, 4000);
+      }
+    } catch {
+      showToast('Network error — could not retry print job.', true, 4000);
+    }
+  };
+
+  const handleSaveBoothLabel = async (boothId: string) => {
+    const label = boothLabelInput.trim();
+    if (!isSignedIn || !label) return;
+    try {
+      const res = await fetch(`/api/admin/booths/${encodeURIComponent(boothId)}`, {
+        method: 'PATCH',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ label }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        booths?: BoothDevice[];
+        error?: string;
+      };
+      if (res.ok && data.booths) {
+        setOverview((prev) => (prev ? { ...prev, booths: data.booths } : prev));
+        setEditingBoothId(null);
+        setBoothLabelInput('');
+        showToast(`Booth renamed to "${label}".`);
+      } else {
+        showToast(data.error || 'Could not rename booth.', true, 4000);
+      }
+    } catch {
+      showToast('Network error — could not rename booth.', true, 4000);
+    }
+  };
+
   const config = overview?.config;
   const summary = overview?.summary;
   const payments = overview?.payments || [];
   const sessions = overview?.sessions || [];
+  const coupons = overview?.coupons || [];
+  const printJobs = overview?.printJobs || [];
+  const booths = overview?.booths || [];
+  const analytics = overview?.analytics;
 
   const paymentBySessionId = useMemo(() => {
     const map = new Map<string, PaymentRecord>();
@@ -912,6 +1526,61 @@ export function RemoteAdminPortal() {
         : `Exported Full Excel Report (${rows.length} row${rows.length === 1 ? '' : 's'} with Payment IDs)`
     );
     setTimeout(() => setCommandFeedback(null), 3500);
+  };
+
+  const exportGstTaxInvoiceCsv = () => {
+    const gstPercent = Math.max(0, Math.min(50, Number(config?.gstPercent ?? draft.gstPercent ?? 0)));
+    const gstin = (config?.gstin || draft.gstin || '').trim();
+    const paidList = payments.filter((p) => p.status === 'paid');
+    const headers = [
+      'InvoiceDate',
+      'OrderID',
+      'PaymentID',
+      'SessionID',
+      'GSTIN',
+      'GSTPercent',
+      'TaxableINR',
+      'CGST_INR',
+      'SGST_INR',
+      'TotalINR',
+      'PaymentMethod',
+      'CouponCode',
+      'DiscountINR',
+    ];
+    const rows = paidList.map((p) => {
+      const total = Number(p.amountInr) || 0;
+      const taxable =
+        gstPercent > 0 ? Math.round((total / (1 + gstPercent / 100)) * 100) / 100 : total;
+      const totalGst = Math.round((total - taxable) * 100) / 100;
+      const cgst = Math.round((totalGst / 2) * 100) / 100;
+      const sgst = Math.round((totalGst - cgst) * 100) / 100;
+      const method =
+        p.paymentMethod ||
+        (p.couponCode && total <= 0
+          ? 'coupon'
+          : total <= 0
+            ? 'free'
+            : p.gatewayPaymentId?.startsWith('cash_')
+              ? 'cash'
+              : p.gateway);
+      return [
+        new Date(p.paidAt || p.createdAt).toLocaleDateString(),
+        p.orderId,
+        p.gatewayPaymentId || '',
+        p.sessionId,
+        gstin,
+        gstPercent,
+        taxable.toFixed(2),
+        cgst.toFixed(2),
+        sgst.toFixed(2),
+        total.toFixed(2),
+        method,
+        p.couponCode || '',
+        p.discountInr ?? 0,
+      ];
+    });
+    downloadCsv(`click-madi-gst-invoices-${todayLocalKey}.csv`, headers, rows);
+    showToast(`Exported GST Tax Invoice CSV (${rows.length} paid record${rows.length === 1 ? '' : 's'})`);
   };
 
   const filteredPayments = useMemo(
@@ -1053,6 +1722,7 @@ export function RemoteAdminPortal() {
     { id: 'monitor', label: 'Live Monitor', mobileLabel: 'Monitor', icon: Monitor },
     { id: 'payments', label: 'Payments', mobileLabel: 'Pay', icon: CreditCard },
     { id: 'sessions', label: 'Gallery', mobileLabel: 'Gallery', icon: Camera },
+    { id: 'analytics', label: 'Analytics', mobileLabel: 'Stats', icon: BarChart3 },
     { id: 'settings', label: 'Settings', mobileLabel: 'Config', icon: Settings },
   ];
 
@@ -1221,7 +1891,7 @@ export function RemoteAdminPortal() {
         )}
 
         {/* Low Paper Supply Alert */}
-        {summary && summary.mediaRemaining <= 20 && (
+        {summary && summary.mediaRemaining <= (config?.lowPaperThreshold ?? 20) && (
           <div className="p-4 rounded-xl bg-red-950/50 border border-red-700/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
               <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
@@ -1230,7 +1900,7 @@ export function RemoteAdminPortal() {
                   Low Print Paper: {summary.mediaRemaining} sheets remaining
                 </div>
                 <div className="text-xs sm:text-sm text-red-200/80">
-                  Refill the paper cassette soon and tap Reset Roll to restore the supply counter.
+                  Below alert threshold ({config?.lowPaperThreshold ?? 20}). Refill the paper cassette soon and tap Reset Paper Roll.
                 </div>
               </div>
             </div>
@@ -1260,17 +1930,31 @@ export function RemoteAdminPortal() {
                 {telemetry.quantity ? ` (${telemetry.quantity})` : ''}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                void sendCommand('CONFIRM_PAYMENT', {
-                  sessionId: telemetry.activeSessionId || undefined,
-                })
-              }
-              className="min-h-[48px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm whitespace-nowrap shrink-0"
-            >
-              Approve Payment Now
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCashApprove({
+                    sessionId: telemetry.activeSessionId || undefined,
+                  })
+                }
+                className="min-h-[48px] px-4 rounded-xl bg-[#26231E] hover:bg-[#322E27] border border-amber-400/50 text-amber-200 font-bold text-sm flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Banknote className="w-4 h-4" />
+                <span>Cash Received</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void sendCommand('CONFIRM_PAYMENT', {
+                    sessionId: telemetry.activeSessionId || undefined,
+                  })
+                }
+                className="min-h-[48px] px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm whitespace-nowrap"
+              >
+                Approve Payment Now
+              </button>
+            </div>
           </div>
         )}
 
@@ -1357,23 +2041,83 @@ export function RemoteAdminPortal() {
                 </div>
 
                 {/* Viewfinder */}
-                <div className="aspect-video rounded-xl bg-[#100F0E] border border-[#2B2721] overflow-hidden flex items-center justify-center relative">
-                  {telemetry?.liveFrameDataUrl ? (
-                    <>
+                <div className="aspect-video rounded-xl bg-[#100F0E] border border-[#2B2721] overflow-hidden flex items-center justify-center relative group">
+                  {/* Always-mounted smooth live video canvas */}
+                  <canvas
+                    ref={liveCanvasRef}
+                    className={`w-full h-full object-contain ${
+                      liveVideoActive && telemetry?.screen !== 'PREVIEW' ? 'block' : 'hidden'
+                    }`}
+                  />
+
+                  {/* Fallback print preview / static frame when reviewing print or before WS video starts */}
+                  {(!liveVideoActive || telemetry?.screen === 'PREVIEW') &&
+                    telemetry?.liveFrameDataUrl && (
                       <img
                         src={telemetry.liveFrameDataUrl}
                         alt="Live booth camera or print feed"
                         className="w-full h-full object-contain"
                       />
-                      <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-md bg-black/75 font-mono text-[11px] text-amber-300">
-                        {telemetry.screen === 'CAPTURE'
-                          ? `LIVE POSE ${Math.min(telemetry.poseIndex + 1, telemetry.poseTotal || 3)}/${telemetry.poseTotal || 3}`
-                          : telemetry.screen === 'PREVIEW'
+                    )}
+
+                  {(liveVideoActive || telemetry?.liveFrameDataUrl) ? (
+                    <>
+                      <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-md bg-black/80 backdrop-blur-sm font-mono text-[11px] flex items-center gap-1.5 text-amber-300">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            liveVideoActive && telemetry?.screen !== 'PREVIEW'
+                              ? liveVideoPaused
+                                ? 'bg-amber-400'
+                                : 'bg-red-500 animate-pulse'
+                              : 'bg-amber-400'
+                          }`}
+                        />
+                        <span>
+                          {telemetry?.screen === 'PREVIEW'
                             ? 'PRINT PREVIEW'
-                            : telemetry.cameraStatus === 'simulated'
-                              ? 'TEST CAMERA LIVE'
-                              : 'STANDBY CAMERA LIVE'}
+                            : liveVideoActive
+                              ? liveVideoPaused
+                                ? 'PAUSED'
+                                : liveVideoStatus?.source === 'simulated'
+                                  ? `TEST LIVE · ${liveVideoFps} FPS`
+                                  : `LIVE · ${liveVideoFps} FPS`
+                              : telemetry?.screen === 'CAPTURE'
+                                ? `POSE ${Math.min((telemetry.poseIndex || 0) + 1, telemetry.poseTotal || 3)}/${telemetry.poseTotal || 3}`
+                                : 'CONNECTING'}
+                        </span>
                       </div>
+
+                      {liveVideoActive && telemetry?.screen !== 'PREVIEW' && (
+                        <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                          <span className="hidden sm:inline px-2 py-1 rounded-md bg-black/80 backdrop-blur-sm font-mono text-[10px] text-[#E6E0D3] tabular-nums">
+                            {liveVideoResolution.w}×{liveVideoResolution.h} · {liveVideoKbps} KB/s
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleCaptureSnapshot}
+                            title="Save live snapshot"
+                            aria-label="Save live snapshot"
+                            className="h-8 w-8 rounded-lg bg-black/80 hover:bg-black text-[#F5F2EB] flex items-center justify-center border border-white/10"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setLiveVideoFullscreen(true)}
+                            title="Open fullscreen live video"
+                            aria-label="Open fullscreen live video"
+                            className="h-8 w-8 rounded-lg bg-black/80 hover:bg-black text-[#F5F2EB] flex items-center justify-center border border-white/10"
+                          >
+                            <Maximize2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      {telemetry?.screen === 'CAPTURE' && liveVideoActive && (
+                        <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-md bg-black/75 font-mono text-[11px] text-[#F5F2EB]">
+                          Pose {Math.min((telemetry.poseIndex || 0) + 1, telemetry.poseTotal || 3)} / {telemetry.poseTotal || 3}
+                        </div>
+                      )}
                     </>
                   ) : (
                     <div className="text-center space-y-3 p-4 sm:p-5 max-w-sm">
@@ -1381,19 +2125,22 @@ export function RemoteAdminPortal() {
                       <div className="text-sm sm:text-base font-bold text-[#F5F2EB]">
                         {!isKioskFresh
                           ? 'Booth Switched Off or Locked'
-                          : telemetry?.cameraStatus === 'error'
+                          : telemetry?.cameraStatus === 'error' || liveVideoStatus?.source === 'error'
                             ? 'Booth Camera Attention Needed'
                             : `Booth on ${telemetry?.screen || 'ATTRACT'} Screen`}
                       </div>
                       <p className="text-xs sm:text-sm text-[#A89F91] leading-relaxed">
                         {!isKioskFresh
-                          ? 'Open the booth screen (/) or tap Turn Booth ON below to unlock and connect the live camera.'
-                          : telemetry?.cameraStatus === 'error'
-                            ? telemetry.cameraError ||
+                          ? 'Open the booth screen (/) or tap Turn Booth ON below to unlock and connect live video.'
+                          : telemetry?.cameraStatus === 'error' || liveVideoStatus?.source === 'error'
+                            ? liveVideoStatus?.error ||
+                              telemetry?.cameraError ||
                               'Allow camera access on the booth device, or switch to Test Camera right here.'
                             : isCamWatchOn
-                              ? 'Connecting to booth camera...'
-                              : 'Tap Watch Live Cam above to view the booth camera right now even before a guest starts.'}
+                              ? liveVideoConnected
+                                ? 'Starting live video stream...'
+                                : 'Connecting live video channel...'
+                              : 'Tap Watch Live Cam above to stream smooth real-time video even before a guest starts.'}
                       </p>
                       <div className="flex flex-wrap items-center justify-center gap-2">
                         {!isKioskFresh && (
@@ -1418,7 +2165,7 @@ export function RemoteAdminPortal() {
                             <span>Turn On Live Cam</span>
                           </button>
                         )}
-                        {isKioskFresh && telemetry?.cameraStatus === 'error' && (
+                        {isKioskFresh && (telemetry?.cameraStatus === 'error' || liveVideoStatus?.source === 'error') && (
                           <button
                             type="button"
                             onClick={() =>
@@ -1438,19 +2185,85 @@ export function RemoteAdminPortal() {
                   )}
                 </div>
 
+                {/* Live Video Quality & Action Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex items-center gap-1 bg-[#12110F] p-1 rounded-xl border border-[#2A2620]">
+                    {(['saver', 'smooth', 'hd'] as VideoQualityPreset[]).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => handleSelectVideoQuality(preset)}
+                        className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                          liveVideoQuality === preset
+                            ? 'bg-amber-400 text-[#141311]'
+                            : 'text-[#A89F91] hover:text-[#F5F2EB]'
+                        }`}
+                      >
+                        {VIDEO_QUALITY_PRESETS[preset].label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {telemetry?.screen === 'CAPTURE' && (
+                      <button
+                        type="button"
+                        onClick={() => void sendCommand('TRIGGER_SNAP')}
+                        className="min-h-[36px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        <span>Snap Now</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLiveVideoPaused((p) => !p)}
+                      className="min-h-[36px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      {liveVideoPaused ? (
+                        <PlayCircle className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <PauseCircle className="w-3.5 h-3.5 text-amber-400" />
+                      )}
+                      <span>{liveVideoPaused ? 'Resume' : 'Pause'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCaptureSnapshot}
+                      disabled={!liveVideoActive}
+                      className="min-h-[36px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Snapshot</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVideoReconnectNonce((n) => n + 1);
+                        sendLiveVideoControl('request_keyframe');
+                      }}
+                      title="Reconnect live video"
+                      className="min-h-[36px] px-2.5 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-[#A89F91]" />
+                    </button>
+                  </div>
+                </div>
+
                 {/* Camera Controls Strip */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      sendLiveVideoControl('flip_camera');
                       void pushConfigPatch(
                         {
                           cameraFacing:
                             config?.cameraFacing === 'environment' ? 'user' : 'environment',
                         },
                         `Camera lens switched to ${config?.cameraFacing === 'environment' ? 'Front' : 'Rear'}`
-                      )
-                    }
+                      );
+                    }}
                     className="min-h-[44px] px-2.5 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
                   >
                     <SwitchCamera className="w-4 h-4 text-amber-400 shrink-0" />
@@ -1461,12 +2274,13 @@ export function RemoteAdminPortal() {
 
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      sendLiveVideoControl('toggle_mirror');
                       void pushConfigPatch(
                         { mirrorPreview: !config?.mirrorPreview },
                         config?.mirrorPreview ? 'Mirror OFF' : 'Mirror ON'
-                      )
-                    }
+                      );
+                    }}
                     className="min-h-[44px] px-2.5 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
                   >
                     <FlipHorizontal className="w-4 h-4 text-amber-400 shrink-0" />
@@ -1493,12 +2307,13 @@ export function RemoteAdminPortal() {
 
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      sendLiveVideoControl('toggle_fill_light');
                       void pushConfigPatch(
                         { studioFillLight: !config?.studioFillLight },
                         config?.studioFillLight ? 'Studio Fill Light OFF' : 'Studio Fill Light ON'
-                      )
-                    }
+                      );
+                    }}
                     className={`min-h-[44px] px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap ${
                       config?.studioFillLight
                         ? 'bg-[#FFF5DF] text-[#141311]'
@@ -1705,6 +2520,159 @@ export function RemoteAdminPortal() {
                     </button>
                   )}
                 </div>
+              </div>
+
+              {/* Multi-Booth Registry & Printer Safeguards */}
+              <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Wifi className="w-4 h-4 text-amber-400" />
+                    <h3 className="font-display text-lg font-bold">Printer &amp; Booths</h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={printerCheckLoading}
+                      onClick={() => void handleCheckPrinterStatus()}
+                      className="min-h-[40px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Wifi className="w-3.5 h-3.5 text-amber-400" />
+                      <span>{printerCheckLoading ? 'Checking...' : 'Check Printer Online'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void sendCommand('TEST_PRINT', {
+                          targetBoothId: selectedBoothId || undefined,
+                        })
+                      }
+                      className="min-h-[40px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Send Test Print</span>
+                    </button>
+                  </div>
+                </div>
+
+                {printerCheckResult && (
+                  <div
+                    className={`p-3 rounded-xl border text-xs ${
+                      printerCheckResult.status === 'reachable'
+                        ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
+                        : printerCheckResult.status === 'error'
+                          ? 'bg-red-950/40 border-red-700/60 text-red-200'
+                          : 'bg-[#141311] border-[#322E27] text-[#EAE4D7]'
+                    }`}
+                  >
+                    {printerCheckResult.message}
+                  </div>
+                )}
+
+                {booths.length > 0 && (
+                  <div className="space-y-2 pt-2 border-t border-[#2A2620]">
+                    <div className="flex items-center justify-between text-xs text-[#A89F91]">
+                      <span>Connected Booths ({booths.length})</span>
+                      {selectedBoothId && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBoothId(null)}
+                          className="text-amber-400 hover:underline font-semibold"
+                        >
+                          Clear Target (All Booths)
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {booths.map((b) => {
+                        const isTarget = selectedBoothId === b.id;
+                        const isEditing = editingBoothId === b.id;
+                        return (
+                          <div
+                            key={b.id}
+                            className={`p-3 rounded-xl border space-y-2 ${
+                              isTarget
+                                ? 'bg-[#25221C] border-amber-400'
+                                : 'bg-[#141311] border-[#2E2A24]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    b.online ? 'bg-emerald-400' : 'bg-[#6F685C]'
+                                  }`}
+                                />
+                                {isEditing ? (
+                                  <input
+                                    type="text"
+                                    value={boothLabelInput}
+                                    onChange={(e) => setBoothLabelInput(e.target.value)}
+                                    maxLength={40}
+                                    className="h-7 px-2 rounded bg-[#1C1A17] border border-[#3A342B] text-xs w-28"
+                                    autoFocus
+                                  />
+                                ) : (
+                                  <span className="font-semibold text-sm truncate">{b.label}</span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleSaveBoothLabel(b.id)}
+                                      className="p-1.5 rounded bg-emerald-700 text-white"
+                                      aria-label="Save booth name"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingBoothId(null)}
+                                      className="p-1.5 rounded bg-[#26231E] text-[#A89F91]"
+                                      aria-label="Cancel rename"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingBoothId(b.id);
+                                      setBoothLabelInput(b.label);
+                                    }}
+                                    className="p-1.5 rounded bg-[#26231E] hover:bg-[#322E27] text-[#A89F91]"
+                                    aria-label="Rename booth"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-[#8E8679]">
+                              <span className="font-mono truncate">
+                                {b.online ? b.screen : 'Offline'}
+                                {b.appVersion ? ` · v${b.appVersion}` : ''}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedBoothId(isTarget ? null : b.id)}
+                                className={`px-2 py-0.5 rounded font-semibold ${
+                                  isTarget
+                                    ? 'bg-amber-400 text-[#141311]'
+                                    : 'bg-[#26231E] text-[#D7D0C3]'
+                                }`}
+                              >
+                                {isTarget ? 'Targeted' : 'Target'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2140,16 +3108,18 @@ export function RemoteAdminPortal() {
               )}
 
               <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 sm:gap-4 pt-1">
-                <label className="col-span-2 block space-y-1">
-                  <span className="text-xs text-[#A89F91]">Merchant UPI VPA (Direct UPI)</span>
-                  <input
-                    type="text"
-                    placeholder="merchant@okaxis"
-                    value={draft.upiVpa || ''}
-                    onChange={(e) => updateDraft((d) => ({ ...d, upiVpa: e.target.value }))}
-                    className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm"
-                  />
-                </label>
+                {draft.paymentGateway === 'upi_direct' && (
+                  <label className="col-span-2 block space-y-1">
+                    <span className="text-xs text-[#A89F91]">Merchant UPI VPA (Direct UPI)</span>
+                    <input
+                      type="text"
+                      placeholder="merchant@okaxis"
+                      value={draft.upiVpa || ''}
+                      onChange={(e) => updateDraft((d) => ({ ...d, upiVpa: e.target.value }))}
+                      className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm"
+                    />
+                  </label>
+                )}
                 <label className="block space-y-1">
                   <span className="text-xs text-[#A89F91]">6 Photos (₹)</span>
                   <input
@@ -2218,6 +3188,149 @@ export function RemoteAdminPortal() {
                   Apply Gateway Settings
                 </button>
               </div>
+            </div>
+
+            {/* Promo Codes / Coupons Manager */}
+            <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-6 space-y-4">
+              <div className="flex items-center gap-2">
+                <Tag className="w-5 h-5 text-amber-400" />
+                <div>
+                  <h3 className="font-display text-xl font-bold">Promo Codes &amp; Coupons</h3>
+                  <p className="text-xs text-[#A89F91]">
+                    Create discount or free VIP codes guests can enter on the payment screen. Validated on the server.
+                  </p>
+                </div>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleCreateCoupon(e)}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
+              >
+                <label className="sm:col-span-3 block space-y-1">
+                  <span className="text-xs text-[#A89F91]">Code</span>
+                  <input
+                    type="text"
+                    placeholder="VIPFREE"
+                    value={couponCodeInput}
+                    onChange={(e) => setCouponCodeInput(e.target.value.toUpperCase())}
+                    maxLength={24}
+                    className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm font-mono uppercase"
+                  />
+                </label>
+                <label className="sm:col-span-2 block space-y-1">
+                  <span className="text-xs text-[#A89F91]">Type</span>
+                  <select
+                    value={couponTypeInput}
+                    onChange={(e) => setCouponTypeInput(e.target.value as CouponDiscountType)}
+                    className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm"
+                  >
+                    <option value="free">100% Free</option>
+                    <option value="percent">% Off</option>
+                    <option value="flat">Flat ₹ Off</option>
+                  </select>
+                </label>
+                <label className="sm:col-span-2 block space-y-1">
+                  <span className="text-xs text-[#A89F91]">
+                    {couponTypeInput === 'percent'
+                      ? 'Percent (%)'
+                      : couponTypeInput === 'flat'
+                        ? 'Amount (₹)'
+                        : 'Value'}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={couponTypeInput === 'percent' ? 100 : 10000}
+                    disabled={couponTypeInput === 'free'}
+                    value={couponTypeInput === 'free' ? 100 : couponValueInput}
+                    onChange={(e) => setCouponValueInput(Number(e.target.value))}
+                    className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm tabular-nums disabled:opacity-45"
+                  />
+                </label>
+                <label className="sm:col-span-2 block space-y-1">
+                  <span className="text-xs text-[#A89F91]">Max Uses (optional)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    placeholder="Unlimited"
+                    value={couponMaxUsesInput}
+                    onChange={(e) => setCouponMaxUsesInput(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm tabular-nums"
+                  />
+                </label>
+                <label className="sm:col-span-1 block space-y-1">
+                  <span className="text-xs text-[#A89F91]">Note</span>
+                  <input
+                    type="text"
+                    placeholder="VIP"
+                    value={couponNoteInput}
+                    onChange={(e) => setCouponNoteInput(e.target.value)}
+                    maxLength={80}
+                    className="w-full h-11 px-2.5 rounded-xl bg-[#12110F] border border-[#322E27] text-xs"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={couponSaving}
+                  className="sm:col-span-2 h-11 px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-sm font-bold whitespace-nowrap"
+                >
+                  {couponSaving ? 'Adding...' : 'Add Code'}
+                </button>
+              </form>
+
+              {coupons.length === 0 ? (
+                <div className="py-4 text-xs text-[#8E8679]">No promo codes created yet.</div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {coupons.map((c) => (
+                    <div
+                      key={c.id}
+                      className={`p-3.5 rounded-xl border flex flex-col gap-2 ${
+                        c.active
+                          ? 'bg-[#141311] border-[#322E27]'
+                          : 'bg-[#141311]/50 border-[#26221C] opacity-70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-amber-300 text-sm">{c.code}</span>
+                        <span className="text-xs font-semibold text-[#EAE4D7]">
+                          {c.type === 'free'
+                            ? 'FREE'
+                            : c.type === 'percent'
+                              ? `${c.value}% OFF`
+                              : `₹${c.value} OFF`}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-xs text-[#8E8679] tabular-nums">
+                        <span>
+                          Used: {c.usedCount} / {c.maxUses ?? '∞'}
+                          {c.note ? ` · ${c.note}` : ''}
+                        </span>
+                        <span className={c.active ? 'text-emerald-400' : 'text-[#8E8679]'}>
+                          {c.active ? 'Active' : 'Paused'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleCoupon(c)}
+                          className="flex-1 min-h-[36px] rounded-lg bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold"
+                        >
+                          {c.active ? 'Pause' : 'Activate'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteCoupon(c)}
+                          className="min-h-[36px] min-w-[36px] rounded-lg bg-red-950/60 hover:bg-red-900/70 text-red-200 flex items-center justify-center"
+                          aria-label={`Delete ${c.code}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Payments & Refunds Queue */}
@@ -2362,13 +3475,20 @@ export function RemoteAdminPortal() {
                         )}
 
                         {p.status === 'pending' && (
-                          <div className="flex gap-2">
+                          <div className="flex flex-wrap gap-2">
                             <button
                               type="button"
                               onClick={() => void handleApprovePayment(p.id)}
                               className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
                             >
                               Approve Paid
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCashApprove({ paymentId: p.id })}
+                              className="min-h-[44px] px-3 rounded-xl bg-[#26231E] border border-amber-400/40 text-amber-200 text-xs font-bold"
+                            >
+                              Cash
                             </button>
                             {p.gateway === 'mock' && (
                               <button
@@ -2452,6 +3572,13 @@ export function RemoteAdminPortal() {
                                       className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
                                     >
                                       Approve Paid
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCashApprove({ paymentId: p.id })}
+                                      className="px-3 py-1.5 rounded-lg bg-[#26231E] border border-amber-400/40 hover:bg-[#322E27] text-amber-200 text-xs font-semibold"
+                                    >
+                                      Cash Received
                                     </button>
                                     {p.gateway === 'mock' && (
                                       <button
@@ -2713,6 +3840,276 @@ export function RemoteAdminPortal() {
           </div>
         )}
 
+        {/* Section: Analytics & GST Tax Reports */}
+        {section === 'analytics' && (() => {
+          const days = analytics?.last7Days || [];
+          const maxRev = Math.max(100, ...days.map((d) => d.revenueInr));
+          const maxPrints = Math.max(1, ...days.map((d) => d.prints));
+          const peakHours = (analytics?.peakHours || []).filter((_, i) => i >= 8 && i <= 23);
+          const maxHour = Math.max(1, ...peakHours.map((h) => h.count));
+          const stripsCount = analytics?.formatSplit.strips ?? sessionBreakdown.strips;
+          const newspaperCount = analytics?.formatSplit.newspaper ?? sessionBreakdown.newspaper;
+          const totalFmt = Math.max(1, stripsCount + newspaperCount);
+          const gst = analytics?.gstSummary || {
+            grossInr: summary?.totalRevenueInr ?? 0,
+            taxableInr: summary?.totalRevenueInr ?? 0,
+            gstInr: 0,
+            gstPercent: config?.gstPercent ?? 0,
+            gstin: config?.gstin || '',
+          };
+          const methods = analytics?.methodBreakdown || [];
+
+          return (
+            <div className="space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-xl sm:text-2xl font-bold">
+                    Daily Analytics &amp; Tax Summary
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#A89F91]">
+                    Last 7 days revenue, print volume, peak hours, and GST-ready invoice export.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={exportGstTaxInvoiceCsv}
+                  className="min-h-[44px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs sm:text-sm font-bold flex items-center gap-2 whitespace-nowrap self-start sm:self-auto"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>Export GST Tax Invoice CSV</span>
+                </button>
+              </div>
+
+              {/* GST Summary KPI Row */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                <div className="p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24]">
+                  <div className="text-xs text-[#A89F91]">Gross Revenue</div>
+                  <div className="font-mono text-2xl font-bold tabular-nums mt-1">
+                    ₹{gst.grossInr.toFixed(0)}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24]">
+                  <div className="text-xs text-[#A89F91]">Taxable Value</div>
+                  <div className="font-mono text-2xl font-bold tabular-nums mt-1">
+                    ₹{gst.taxableInr.toFixed(2)}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24]">
+                  <div className="text-xs text-[#A89F91]">GST ({gst.gstPercent}%)</div>
+                  <div className="font-mono text-2xl font-bold tabular-nums text-amber-400 mt-1">
+                    ₹{gst.gstInr.toFixed(2)}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24]">
+                  <div className="text-xs text-[#A89F91]">GSTIN</div>
+                  <div className="font-mono text-sm font-bold truncate mt-2 text-[#EAE4D7]">
+                    {gst.gstin || 'Not set (Settings)'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                {/* Pure-SVG Last 7 Days Revenue & Prints Chart */}
+                <div className="lg:col-span-7 bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display text-lg font-bold">Last 7 Days Revenue &amp; Prints</h3>
+                    <div className="flex items-center gap-3 text-xs text-[#A89F91]">
+                      <span className="flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" />
+                        <span>Revenue (₹)</span>
+                      </span>
+                      <span className="flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400" />
+                        <span>Prints</span>
+                      </span>
+                    </div>
+                  </div>
+                  <div className="w-full overflow-x-auto">
+                    <svg viewBox="0 0 560 220" className="w-full min-w-[420px] h-52" role="img" aria-label="Last 7 days revenue and prints chart">
+                      {[0, 0.25, 0.5, 0.75, 1].map((t) => {
+                        const y = 175 - t * 145;
+                        return (
+                          <line
+                            key={t}
+                            x1="28"
+                            y1={y}
+                            x2="548"
+                            y2={y}
+                            stroke="#2E2A24"
+                            strokeWidth="1"
+                          />
+                        );
+                      })}
+                      {days.map((d, idx) => {
+                        const x = 44 + idx * 72;
+                        const revH = Math.max(2, (d.revenueInr / maxRev) * 140);
+                        const printH = Math.max(2, (d.prints / maxPrints) * 140);
+                        return (
+                          <g key={d.date}>
+                            <rect
+                              x={x}
+                              y={175 - revH}
+                              width="20"
+                              height={revH}
+                              rx="4"
+                              fill="#FBBF24"
+                            />
+                            <text
+                              x={x + 10}
+                              y={170 - revH}
+                              textAnchor="middle"
+                              fill="#FDE68A"
+                              fontSize="9"
+                              fontFamily="monospace"
+                            >
+                              {d.revenueInr > 0 ? `₹${d.revenueInr}` : ''}
+                            </text>
+                            <rect
+                              x={x + 24}
+                              y={175 - printH}
+                              width="16"
+                              height={printH}
+                              rx="4"
+                              fill="#34D399"
+                            />
+                            <text
+                              x={x + 32}
+                              y={170 - printH}
+                              textAnchor="middle"
+                              fill="#A7F3D0"
+                              fontSize="9"
+                              fontFamily="monospace"
+                            >
+                              {d.prints > 0 ? d.prints : ''}
+                            </text>
+                            <text
+                              x={x + 20}
+                              y="196"
+                              textAnchor="middle"
+                              fill="#A89F91"
+                              fontSize="10"
+                            >
+                              {d.label}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                </div>
+
+                {/* Format Split & Payment Method Breakdown */}
+                <div className="lg:col-span-5 space-y-5">
+                  <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
+                    <h3 className="font-display text-lg font-bold">Strips vs. Newspaper</h3>
+                    <div className="space-y-3">
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs">
+                          <span className="text-[#EAE4D7] font-semibold">Photo Strips</span>
+                          <span className="font-mono tabular-nums text-amber-400">
+                            {stripsCount} ({Math.round((stripsCount / totalFmt) * 100)}%)
+                          </span>
+                        </div>
+                        <div className="h-3 rounded-full bg-[#12110F] overflow-hidden">
+                          <div
+                            className="h-full bg-amber-400 rounded-full"
+                            style={{ width: `${Math.round((stripsCount / totalFmt) * 100)}%` }}
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-xs">
+                          <span className="text-[#EAE4D7] font-semibold">Newspaper Broadsheet</span>
+                          <span className="font-mono tabular-nums text-emerald-400">
+                            {newspaperCount} ({Math.round((newspaperCount / totalFmt) * 100)}%)
+                          </span>
+                        </div>
+                        <div className="h-3 rounded-full bg-[#12110F] overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-400 rounded-full"
+                            style={{ width: `${Math.round((newspaperCount / totalFmt) * 100)}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-3">
+                    <h3 className="font-display text-lg font-bold">Payment Methods</h3>
+                    {methods.length === 0 ? (
+                      <div className="text-xs text-[#8E8679]">No completed payments yet.</div>
+                    ) : (
+                      <div className="space-y-2">
+                        {methods.map((m) => (
+                          <div
+                            key={m.method}
+                            className="flex items-center justify-between py-2 border-b border-[#27231E] text-sm"
+                          >
+                            <span className="capitalize font-medium text-[#EAE4D7]">
+                              {m.method.replace('_', ' ')}
+                            </span>
+                            <span className="font-mono tabular-nums text-xs text-[#A89F91]">
+                              {m.count} txn ·{' '}
+                              <span className="text-amber-400 font-bold">₹{m.revenueInr}</span>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Pure-SVG Peak Hours Chart */}
+              <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
+                <h3 className="font-display text-lg font-bold">Peak Hours (8 AM – 11 PM)</h3>
+                <div className="w-full overflow-x-auto">
+                  <svg viewBox="0 0 640 160" className="w-full min-w-[460px] h-40" role="img" aria-label="Peak hours bar chart">
+                    {peakHours.map((h, idx) => {
+                      const x = 16 + idx * 38;
+                      const barH = Math.max(3, (h.count / maxHour) * 105);
+                      const label = h.hour === 12 ? '12p' : h.hour > 12 ? `${h.hour - 12}p` : `${h.hour}a`;
+                      return (
+                        <g key={h.hour}>
+                          <rect
+                            x={x}
+                            y={128 - barH}
+                            width="26"
+                            height={barH}
+                            rx="4"
+                            fill={h.count > 0 ? '#FBBF24' : '#26231E'}
+                          />
+                          {h.count > 0 && (
+                            <text
+                              x={x + 13}
+                              y={123 - barH}
+                              textAnchor="middle"
+                              fill="#FDE68A"
+                              fontSize="9"
+                              fontFamily="monospace"
+                            >
+                              {h.count}
+                            </text>
+                          )}
+                          <text
+                            x={x + 13}
+                            y="146"
+                            textAnchor="middle"
+                            fill="#8E8679"
+                            fontSize="9"
+                          >
+                            {label}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Section: Remote Settings & Supplies */}
         {section === 'settings' && (
           <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-6 space-y-6">
@@ -2795,8 +4192,103 @@ export function RemoteAdminPortal() {
                   <option value="obsidian">Midnight Obsidian</option>
                   <option value="blush">Soft Blush</option>
                   <option value="sage">Studio Sage</option>
+                  <option value="gold">Royal Gold</option>
+                  <option value="rose">Velvet Rose</option>
                 </select>
+                <div className="flex items-center gap-2 pt-1.5">
+                  {(
+                    [
+                      { id: 'cream', bg: '#F4EFE6', label: 'Cream' },
+                      { id: 'obsidian', bg: '#161412', label: 'Obsidian' },
+                      { id: 'blush', bg: '#F5E4E4', label: 'Blush' },
+                      { id: 'sage', bg: '#E3EAE4', label: 'Sage' },
+                      { id: 'gold', bg: '#FAF3E0', label: 'Gold' },
+                      { id: 'rose', bg: '#F8EBEE', label: 'Rose' },
+                    ] as { id: StripTheme; bg: string; label: string }[]
+                  ).map((swatch) => (
+                    <button
+                      key={swatch.id}
+                      type="button"
+                      onClick={() => updateDraft((d) => ({ ...d, stripTheme: swatch.id }))}
+                      title={swatch.label}
+                      aria-label={swatch.label}
+                      className={`w-7 h-7 rounded-full border-2 transition-transform ${
+                        (draft.stripTheme || 'cream') === swatch.id
+                          ? 'border-amber-400 scale-110'
+                          : 'border-[#3A342B]'
+                      }`}
+                      style={{ backgroundColor: swatch.bg }}
+                    />
+                  ))}
+                </div>
               </label>
+            </div>
+
+            {/* Event Branding Logo Upload */}
+            <div className="p-4 rounded-xl bg-[#141311] border border-[#2E2A24] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="w-16 h-16 rounded-xl bg-[#1C1A17] border border-[#322E27] flex items-center justify-center overflow-hidden shrink-0">
+                  {config?.hasEventLogo ? (
+                    <img
+                      src={`/api/event-logo?t=${encodeURIComponent(config.eventLogoUpdatedAt || '1')}`}
+                      alt="Event logo preview"
+                      className="w-full h-full object-contain p-1"
+                    />
+                  ) : (
+                    <Upload className="w-5 h-5 text-[#6F685C]" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="font-semibold text-sm">Custom Event Logo</div>
+                  <div className="text-xs text-[#A89F91]">
+                    Shown subtly on the Attract screen and stamped on printed strips &amp; newspapers. PNG, JPG, or WebP (max 2 MB).
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  ref={logoInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleUploadEventLogo(f);
+                  }}
+                />
+                {config?.hasEventLogo && (
+                  <label className="flex items-center gap-2 px-3 min-h-[40px] rounded-xl bg-[#1C1A17] border border-[#322E27] text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.eventLogoEnabled ?? config.eventLogoEnabled)}
+                      onChange={(e) =>
+                        updateDraft((d) => ({ ...d, eventLogoEnabled: e.target.checked }))
+                      }
+                      className="w-4 h-4 accent-amber-400"
+                    />
+                    <span>Show Logo</span>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  disabled={logoUploading}
+                  onClick={() => logoInputRef.current?.click()}
+                  className="min-h-[40px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{logoUploading ? 'Uploading...' : config?.hasEventLogo ? 'Replace Logo' : 'Upload Logo'}</span>
+                </button>
+                {config?.hasEventLogo && (
+                  <button
+                    type="button"
+                    disabled={logoUploading}
+                    onClick={() => void handleRemoveEventLogo()}
+                    className="min-h-[40px] px-3 rounded-xl bg-red-950/60 hover:bg-red-900/70 text-red-200 text-xs font-semibold"
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
@@ -2933,6 +4425,61 @@ export function RemoteAdminPortal() {
                   className="w-5 h-5 accent-amber-400"
                 />
               </label>
+              <label className="flex items-center justify-between p-4 rounded-xl bg-[#141311] border border-[#2E2A24] cursor-pointer text-sm">
+                <span>Countdown Voice Prompts</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.voicePromptsEnabled ?? true)}
+                  onChange={(e) =>
+                    updateDraft((d) => ({ ...d, voicePromptsEnabled: e.target.checked }))
+                  }
+                  className="w-5 h-5 accent-amber-400"
+                />
+              </label>
+            </div>
+
+            {/* Paper Alert Threshold & GST Invoice Settings */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
+              <label className="block space-y-1">
+                <span className="text-xs text-[#A89F91]">Low Paper Alert Threshold (sheets)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={draft.lowPaperThreshold ?? 20}
+                  onChange={(e) =>
+                    updateDraft((d) => ({ ...d, lowPaperThreshold: Number(e.target.value) }))
+                  }
+                  className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm tabular-nums"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs text-[#A89F91]">GST Rate (%)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  step="0.5"
+                  value={draft.gstPercent ?? 0}
+                  onChange={(e) =>
+                    updateDraft((d) => ({ ...d, gstPercent: Number(e.target.value) }))
+                  }
+                  className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm tabular-nums"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs text-[#A89F91]">Business GSTIN (Optional)</span>
+                <input
+                  type="text"
+                  maxLength={20}
+                  placeholder="22AAAAA0000A1Z5"
+                  value={draft.gstin || ''}
+                  onChange={(e) =>
+                    updateDraft((d) => ({ ...d, gstin: e.target.value.toUpperCase() }))
+                  }
+                  className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm font-mono uppercase"
+                />
+              </label>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
@@ -2980,6 +4527,81 @@ export function RemoteAdminPortal() {
               >
                 Push Settings to Tablet
               </button>
+            </div>
+
+            {/* Print Queue & Failed Job Retry */}
+            <div className="pt-5 border-t border-[#2E2A24] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-lg font-bold">Print Queue &amp; Retry</h3>
+                  <p className="text-xs text-[#A89F91]">
+                    Recent print jobs dispatched from the booth. Retry any failed or skipped job in one tap.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={printerCheckLoading}
+                    onClick={() => void handleCheckPrinterStatus()}
+                    className="min-h-[40px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Wifi className="w-3.5 h-3.5 text-amber-400" />
+                    <span>{printerCheckLoading ? 'Checking...' : 'Check Printer'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void sendCommand('TEST_PRINT')}
+                    className="min-h-[40px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Test Print</span>
+                  </button>
+                </div>
+              </div>
+
+              {printJobs.length === 0 ? (
+                <div className="text-xs text-[#8E8679] py-3">No print jobs logged yet.</div>
+              ) : (
+                <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                  {printJobs.slice(0, 25).map((job) => (
+                    <div
+                      key={job.id}
+                      className="p-3 rounded-xl bg-[#141311] border border-[#2E2A24] flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold capitalize text-[#EAE4D7]">
+                          {job.format} · {job.copies} cop{job.copies === 1 ? 'y' : 'ies'} ·{' '}
+                          <span className="font-mono text-[#A89F91]">{job.mode}</span>
+                        </div>
+                        <div className="text-[#8E8679] tabular-nums">
+                          {new Date(job.createdAt).toLocaleString()}
+                          {job.error ? ` · ${job.error}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`uppercase font-bold text-[10px] px-2 py-0.5 rounded ${
+                            job.status === 'failed'
+                              ? 'bg-red-950/70 text-red-300 border border-red-700/50'
+                              : job.status === 'queued'
+                                ? 'bg-amber-500/20 text-amber-300 border border-amber-400/40'
+                                : 'bg-emerald-950/60 text-emerald-300 border border-emerald-700/40'
+                          }`}
+                        >
+                          {job.status}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRetryPrintJob(job.id)}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB] font-semibold"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Data Cleanup & Excel Export */}
@@ -3083,7 +4705,7 @@ export function RemoteAdminPortal() {
       {/* Mobile Fixed Bottom Thumb Navigation Bar */}
       <nav
         aria-label="Remote portal navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#191714]/95 backdrop-blur-md border-t border-[#2E2A24] grid grid-cols-4 items-center"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#191714]/95 backdrop-blur-md border-t border-[#2E2A24] grid grid-cols-5 items-center"
       >
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -3199,6 +4821,123 @@ export function RemoteAdminPortal() {
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+      {/* Fullscreen Live Video Theater Modal */}
+      {liveVideoFullscreen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/95 flex flex-col p-3 sm:p-5 gap-3"
+          onClick={() => setLiveVideoFullscreen(false)}
+        >
+          <div
+            className="flex items-center justify-between gap-3 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
+              <span className="font-mono text-sm font-bold text-[#F5F2EB] truncate">
+                LIVE · {liveVideoFps} FPS · {liveVideoResolution.w}×{liveVideoResolution.h}
+              </span>
+              <span className="hidden sm:inline font-mono text-xs text-[#A89F91]">
+                {liveVideoKbps} KB/s
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="hidden sm:flex items-center gap-1 bg-[#1A1815] p-1 rounded-xl border border-[#2E2A24]">
+                {(['saver', 'smooth', 'hd'] as VideoQualityPreset[]).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => handleSelectVideoQuality(preset)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-xs font-bold ${
+                      liveVideoQuality === preset
+                        ? 'bg-amber-400 text-[#141311]'
+                        : 'text-[#A89F91] hover:text-[#F5F2EB]'
+                    }`}
+                  >
+                    {VIDEO_QUALITY_PRESETS[preset].label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setLiveVideoFullscreen(false)}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB] flex items-center justify-center"
+                aria-label="Close fullscreen live video"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            className="flex-1 min-h-0 flex items-center justify-center bg-[#0A0908] rounded-2xl overflow-hidden border border-[#2A2620]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <canvas
+              ref={fullscreenCanvasRef}
+              className="max-w-full max-h-full w-auto h-auto object-contain"
+            />
+          </div>
+
+          <div
+            className="flex flex-wrap items-center justify-center gap-2 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {telemetry?.screen === 'CAPTURE' && (
+              <button
+                type="button"
+                onClick={() => void sendCommand('TRIGGER_SNAP')}
+                className="min-h-[44px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs sm:text-sm font-bold flex items-center gap-1.5"
+              >
+                <Zap className="w-4 h-4" />
+                <span>Snap Now</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                sendLiveVideoControl('flip_camera');
+                void pushConfigPatch(
+                  {
+                    cameraFacing:
+                      config?.cameraFacing === 'environment' ? 'user' : 'environment',
+                  },
+                  `Camera lens switched to ${config?.cameraFacing === 'environment' ? 'Front' : 'Rear'}`
+                );
+              }}
+              className="min-h-[44px] px-4 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs sm:text-sm font-semibold flex items-center gap-1.5"
+            >
+              <SwitchCamera className="w-4 h-4 text-amber-400" />
+              <span>Flip Camera</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                sendLiveVideoControl('toggle_fill_light');
+                void pushConfigPatch(
+                  { studioFillLight: !config?.studioFillLight },
+                  config?.studioFillLight ? 'Studio Fill Light OFF' : 'Studio Fill Light ON'
+                );
+              }}
+              className={`min-h-[44px] px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-1.5 ${
+                config?.studioFillLight
+                  ? 'bg-[#FFF5DF] text-[#141311]'
+                  : 'bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB]'
+              }`}
+            >
+              <Sun className="w-4 h-4" />
+              <span>Light: {config?.studioFillLight ? 'ON' : 'OFF'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCaptureSnapshot}
+              className="min-h-[44px] px-4 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs sm:text-sm font-semibold flex items-center gap-1.5"
+            >
+              <Download className="w-4 h-4 text-amber-400" />
+              <span>Save Snapshot</span>
+            </button>
           </div>
         </div>
       )}

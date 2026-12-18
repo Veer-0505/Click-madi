@@ -108,18 +108,13 @@ class MockGatewayAdapter implements PaymentGatewayAdapter {
   readonly mode: PaymentGatewayMode = 'mock';
 
   async createQrOrder(input: CreateQrOrderInput): Promise<CreateQrOrderResult> {
-    const orderId = `mock_qr_${crypto.randomBytes(6).toString('hex')}`;
-    const vpa = normalizeUpiVpa(input.upiVpa) || 'sandbox@upi';
-    const qrPayload = buildStandardUpiQrUri(
-      vpa,
-      input.upiMerchantName || 'Click Madi',
-      input.amountInr,
-      `Session ${input.sessionId.slice(0, 8)}`
-    );
+    const orderId = `mock_sandbox_${crypto.randomBytes(6).toString('hex')}`;
+    const qrPayload = `sandbox://clickmadi/test-payment/${orderId}?amount=${input.amountInr}`;
     return {
       gateway: 'mock',
       orderId,
       qrPayload,
+      methodLabel: 'Sandbox Test Mode',
     };
   }
 }

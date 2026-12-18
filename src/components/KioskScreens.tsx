@@ -9,7 +9,9 @@ import {
   QrCode,
   RotateCcw,
   SlidersHorizontal,
+  SmilePlus,
   Sparkles,
+  Tag,
 } from 'lucide-react';
 import {
   DEFAULT_PHOTO_EDITS,
@@ -40,6 +42,16 @@ export function AttractScreen({ config, onStart }: AttractScreenProps) {
       {/* Left: Editorial Studio Hero */}
       <div className="flex-1 flex flex-col justify-between py-2 sm:py-6 gap-8">
         <div className="space-y-6">
+          {config.hasEventLogo && config.eventLogoEnabled && (
+            <div className="flex items-center">
+              <img
+                src={`/api/event-logo?v=${encodeURIComponent(config.eventLogoUpdatedAt || '1')}`}
+                alt="Event logo"
+                className="max-h-14 w-auto object-contain rounded-lg"
+              />
+            </div>
+          )}
+
           <div className="text-sm sm:text-base text-[#B8B1A3] tracking-wide">
             {config.privateMode ? 'Private Photo Studio' : 'Self-Serve Photo Booth'}
             <span className="mx-2 text-[#5B5245]" aria-hidden="true">·</span>
@@ -484,6 +496,9 @@ interface PaymentScreenProps {
   paymentExpired?: boolean;
   checkingPayment?: boolean;
   secondsLeft: number;
+  appliedCouponCode?: string | null;
+  discountInr?: number;
+  onApplyCoupon?: (code: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
   onConfirmTestPayment: () => void;
   onCheckPayment?: () => void;
   onRetryPayment?: () => void;
@@ -500,6 +515,9 @@ export function PaymentScreen({
   paymentExpired = false,
   checkingPayment = false,
   secondsLeft,
+  appliedCouponCode = null,
+  discountInr = 0,
+  onApplyCoupon,
   onConfirmTestPayment,
   onCheckPayment,
   onRetryPayment,
@@ -507,14 +525,144 @@ export function PaymentScreen({
   onBack,
 }: PaymentScreenProps) {
   const [proxyFailed, setProxyFailed] = useState(false);
+  const [promoOpen, setPromoOpen] = useState(false);
+  const [promoInput, setPromoInput] = useState('');
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoFeedback, setPromoFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     setProxyFailed(false);
   }, [qrImageUrl]);
 
+  const submitPromo = async () => {
+    if (!onApplyCoupon || !promoInput.trim()) return;
+    setPromoBusy(true);
+    setPromoFeedback(null);
+    const res = await onApplyCoupon(promoInput.trim());
+    setPromoBusy(false);
+    if (res.ok) {
+      setPromoFeedback({ ok: true, text: res.message || 'Promo code applied!' });
+      setPromoInput('');
+    } else {
+      setPromoFeedback({ ok: false, text: res.error || 'Could not apply code.' });
+    }
+  };
+
+  const renderPromoBlock = () => {
+    if (!onApplyCoupon) return null;
+    if (appliedCouponCode) {
+      return (
+        <div className="w-full max-w-md px-4 py-2.5 rounded-xl bg-emerald-950/50 border border-emerald-700/60 text-emerald-200 text-sm flex items-center justify-center gap-2">
+          <Tag className="w-4 h-4 shrink-0" />
+          <span>
+            Code <strong>{appliedCouponCode}</strong> applied
+            {discountInr > 0 ? ` (−₹${discountInr})` : ''}
+          </span>
+        </div>
+      );
+    }
+    if (!promoOpen) {
+      return (
+        <button
+          type="button"
+          onClick={() => setPromoOpen(true)}
+          className="inline-flex items-center gap-2 text-sm text-amber-300 hover:text-amber-200 underline underline-offset-4"
+        >
+          <Tag className="w-4 h-4" />
+          <span>Have a Promo Code?</span>
+        </button>
+      );
+    }
+    return (
+      <div className="w-full max-w-md space-y-2 text-left">
+        <div className="flex gap-2">
+          <input
+            type="text"
+            value={promoInput}
+            onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
+            placeholder="ENTER CODE"
+            maxLength={24}
+            className="flex-1 min-h-[46px] px-3 rounded-xl bg-[#0F0E0C] border border-[#3A342B] text-[#F5F2EB] font-mono text-sm uppercase tracking-wider focus:outline-none focus:border-amber-400"
+          />
+          <button
+            type="button"
+            disabled={promoBusy || !promoInput.trim()}
+            onClick={() => void submitPromo()}
+            className="min-h-[46px] px-5 rounded-xl bg-[#2B261E] hover:bg-[#3A3327] disabled:opacity-50 border border-amber-400/50 text-amber-300 text-sm font-bold whitespace-nowrap"
+          >
+            {promoBusy ? '...' : 'Apply'}
+          </button>
+        </div>
+        {promoFeedback && (
+          <div
+            className={`text-xs ${
+              promoFeedback.ok ? 'text-emerald-300' : 'text-red-300'
+            }`}
+          >
+            {promoFeedback.text}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const mins = Math.floor(secondsLeft / 60);
   const secs = String(secondsLeft % 60).padStart(2, '0');
-  const displayQr = (!proxyFailed && qrImageUrl) || qrDataUrl;
+  const isSandbox = gateway === 'mock';
+  const displayQr = !isSandbox ? (!proxyFailed && qrImageUrl) || qrDataUrl : '';
+
+  if (isSandbox) {
+    return (
+      <div className="flex flex-col min-h-full w-full p-6 sm:p-10 gap-6 max-w-4xl mx-auto">
+        <div className="flex items-center justify-between gap-4 shrink-0">
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[58px] px-6 rounded-xl bg-[#1D1A16] hover:bg-[#29241E] border border-[#342F27] text-[#F5F2EB] text-lg sm:text-xl font-semibold flex items-center gap-3 transition-colors whitespace-nowrap"
+          >
+            <ArrowLeft className="w-5 h-5" />
+            <span>Back</span>
+          </button>
+          <div className="font-mono text-base sm:text-lg text-amber-400">
+            Sandbox Test Mode
+          </div>
+        </div>
+
+        <div className="flex-1 flex flex-col items-center justify-center text-center gap-6 bg-[#171512]/90 border border-amber-400/35 rounded-3xl p-8 sm:p-12 shadow-2xl">
+          <div className="w-16 h-16 rounded-2xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center text-amber-400">
+            <Sparkles className="w-8 h-8" />
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-sm sm:text-base uppercase tracking-wider text-amber-400 font-bold">
+              Test Payment Active
+            </div>
+            <div className="font-display text-5xl sm:text-6xl font-extrabold tabular-nums text-[#F5F2EB]">
+              ₹{priceInr}
+            </div>
+            <p className="text-base sm:text-lg text-[#C8C0B2] max-w-md mx-auto leading-relaxed pt-1">
+              Sandbox mode is enabled. No real money, UPI, or Razorpay payment is requested. Tap below to continue straight to the camera.
+            </p>
+          </div>
+
+          {paymentError && (
+            <div className="w-full max-w-md p-4 rounded-xl bg-red-950/60 border border-red-800/80 text-red-100 text-base">
+              {paymentError}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={onConfirmTestPayment}
+            className="w-full max-w-md min-h-[72px] px-8 rounded-2xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xl sm:text-2xl font-bold transition-colors shadow-lg"
+          >
+            I Have Paid — Next Step
+          </button>
+          {renderPromoBlock()}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col min-h-full w-full p-6 sm:p-10 gap-6 max-w-6xl mx-auto">
@@ -577,10 +725,8 @@ export function PaymentScreen({
               {paymentExpired
                 ? 'Session Timer Reached Zero'
                 : gateway === 'razorpay'
-                  ? 'Scan with Phone UPI App'
-                  : gateway === 'upi_direct'
-                    ? 'Scan with GPay, PhonePe or Paytm'
-                    : 'Sandbox Test Payment Mode'}
+                  ? 'Razorpay UPI QR'
+                  : 'Direct Merchant UPI QR'}
             </div>
             <div className="font-display text-5xl sm:text-6xl font-extrabold tabular-nums">
               ₹{priceInr}
@@ -597,7 +743,9 @@ export function PaymentScreen({
             </p>
           ) : (
             <p className="text-lg sm:text-xl text-[#C8C0B2] leading-relaxed">
-              Scan the QR with GPay, PhonePe, Paytm, or your phone camera. The booth starts the camera automatically once payment clears — no need to return to any page on your phone.
+              {gateway === 'razorpay'
+                ? 'Scan the QR with GPay, PhonePe, Paytm, or your phone camera. The booth starts the camera automatically once payment clears.'
+                : 'Scan the QR with GPay, PhonePe, or Paytm to pay directly to the merchant UPI ID. The operator or booth confirms once received.'}
             </p>
           )}
 
@@ -612,7 +760,7 @@ export function PaymentScreen({
                   Generate New QR
                 </button>
               )}
-              {onCheckPayment && (
+              {gateway === 'razorpay' && onCheckPayment && (
                 <button
                   type="button"
                   disabled={checkingPayment}
@@ -644,16 +792,7 @@ export function PaymentScreen({
                   {checkingPayment ? 'Checking Razorpay...' : 'I Have Paid — Check Status'}
                 </button>
               )}
-
-              {gateway === 'mock' && (
-                <button
-                  type="button"
-                  onClick={onConfirmTestPayment}
-                  className="w-full min-h-[68px] px-8 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xl sm:text-2xl font-bold transition-colors"
-                >
-                  Simulate Test Payment
-                </button>
-              )}
+              <div className="pt-2">{renderPromoBlock()}</div>
             </>
           )}
         </div>
@@ -703,6 +842,17 @@ interface PreviewScreenProps {
   onRetake: () => void;
 }
 
+const STICKER_PALETTE: { symbol: string; label: string; x: number; y: number }[] = [
+  { symbol: '❤️', label: 'Heart', x: 0.86, y: 0.18 },
+  { symbol: '✨', label: 'Sparkles', x: 0.15, y: 0.18 },
+  { symbol: '⭐', label: 'Star', x: 0.86, y: 0.82 },
+  { symbol: '👑', label: 'Crown', x: 0.5, y: 0.15 },
+  { symbol: '😎', label: 'Cool', x: 0.16, y: 0.82 },
+  { symbol: '🎉', label: 'Party', x: 0.84, y: 0.5 },
+  { symbol: '📸', label: 'Camera', x: 0.14, y: 0.5 },
+  { symbol: '🦋', label: 'Butterfly', x: 0.72, y: 0.2 },
+];
+
 export function PreviewScreen({
   previewDataUrl,
   previewError = null,
@@ -716,26 +866,42 @@ export function PreviewScreen({
   onPrint,
   onRetake,
 }: PreviewScreenProps) {
-  const [editorTab, setEditorTab] = useState<'filters' | 'adjust'>('filters');
+  const [editorTab, setEditorTab] = useState<'filters' | 'adjust' | 'fun'>('filters');
   const isSelphy = printerProfile === 'canon_selphy_cp1500';
   const defaultPreset: PhotoFilterPreset = format === 'newspaper' ? 'sepia' : 'original';
 
+  const stickers = edits.stickers || [];
   const hasCustomAdjustments =
     edits.brightness !== 0 ||
     edits.contrast !== 0 ||
     edits.saturation !== 0 ||
     edits.warmth !== 0 ||
     edits.zoom !== 1 ||
+    Boolean(edits.caption?.trim()) ||
+    stickers.length > 0 ||
     edits.filter !== defaultPreset;
 
-  const updateSlider = (key: keyof Omit<PhotoEditAdjustments, 'filter'>, value: number) => {
+  const updateSlider = (
+    key: 'brightness' | 'contrast' | 'saturation' | 'warmth' | 'zoom',
+    value: number
+  ) => {
     onChangeEdits({ ...edits, [key]: value });
+  };
+
+  const toggleSticker = (item: { symbol: string; x: number; y: number }) => {
+    const exists = stickers.some((s) => s.symbol === item.symbol);
+    const nextStickers = exists
+      ? stickers.filter((s) => s.symbol !== item.symbol)
+      : [...stickers.slice(-5), { id: `${item.symbol}-${Date.now()}`, symbol: item.symbol, x: item.x, y: item.y, scale: 1 }];
+    onChangeEdits({ ...edits, stickers: nextStickers });
   };
 
   const handleResetEdits = () => {
     onChangeEdits({
       ...DEFAULT_PHOTO_EDITS,
       filter: defaultPreset,
+      caption: '',
+      stickers: [],
     });
   };
 
@@ -788,30 +954,42 @@ export function PreviewScreen({
           </div>
 
           {/* Segmented Editor Mode Switch */}
-          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#11100E] border border-[#2C2821]">
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#11100E] border border-[#2C2821]">
             <button
               type="button"
               onClick={() => setEditorTab('filters')}
-              className={`min-h-[44px] rounded-lg text-sm font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                 editorTab === 'filters'
                   ? 'bg-amber-400 text-[#141311]'
                   : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
               }`}
             >
               <Sparkles className="w-4 h-4" />
-              <span>Color & B&W</span>
+              <span>Filters</span>
             </button>
             <button
               type="button"
               onClick={() => setEditorTab('adjust')}
-              className={`min-h-[44px] rounded-lg text-sm font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                 editorTab === 'adjust'
                   ? 'bg-amber-400 text-[#141311]'
                   : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
               }`}
             >
               <SlidersHorizontal className="w-4 h-4" />
-              <span>Adjust Photo</span>
+              <span>Adjust</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorTab('fun')}
+              className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                editorTab === 'fun'
+                  ? 'bg-amber-400 text-[#141311]'
+                  : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
+              }`}
+            >
+              <SmilePlus className="w-4 h-4" />
+              <span>Stickers</span>
             </button>
           </div>
 
@@ -937,6 +1115,60 @@ export function PreviewScreen({
             </div>
           )}
 
+          {/* Tab 3: Stickers & Custom Caption */}
+          {editorTab === 'fun' && (
+            <div className="p-4 rounded-xl bg-[#191714] border border-[#2E2A24] space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs sm:text-sm text-[#C8C0B2] font-medium">
+                  Custom Caption on Print
+                </label>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={edits.caption || ''}
+                  onChange={(e) => onChangeEdits({ ...edits, caption: e.target.value })}
+                  placeholder="e.g. Best Night Ever!"
+                  className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#0F0E0C] border border-[#3A342B] text-[#F5F2EB] text-sm focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs sm:text-sm">
+                  <span className="text-[#C8C0B2] font-medium">Tap Stickers to Add</span>
+                  {stickers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeEdits({ ...edits, stickers: [] })}
+                      className="text-xs text-amber-300 hover:underline"
+                    >
+                      Clear ({stickers.length})
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {STICKER_PALETTE.map((item) => {
+                    const active = stickers.some((s) => s.symbol === item.symbol);
+                    return (
+                      <button
+                        key={item.symbol}
+                        type="button"
+                        onClick={() => toggleSticker(item)}
+                        className={`min-h-[52px] rounded-xl border text-2xl flex items-center justify-center transition-colors ${
+                          active
+                            ? 'border-amber-400 bg-amber-400/20'
+                            : 'border-[#2E2A24] bg-[#12110F] hover:bg-[#221F1A]'
+                        }`}
+                        title={item.label}
+                      >
+                        {item.symbol}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
           {hasCustomAdjustments && (
             <button
               type="button"
@@ -1024,6 +1256,7 @@ interface ThanksScreenProps {
   galleryUrl: string;
   previewDataUrl: string | null;
   btsPhotos?: string[];
+  boomerangDataUrl?: string | null;
   secondsLeft: number;
   retentionHours: number;
   printerProfile?: PrinterProfile;
@@ -1036,6 +1269,7 @@ export function ThanksScreen({
   galleryUrl,
   previewDataUrl,
   btsPhotos = [],
+  boomerangDataUrl = null,
   secondsLeft,
   retentionHours,
   printerProfile = 'canon_selphy_cp1500',
@@ -1136,12 +1370,25 @@ export function ThanksScreen({
               className="max-h-[380px] max-w-full object-contain rounded-lg shadow-2xl"
             />
           )}
-          {btsPhotos.length > 0 && (
+          {(btsPhotos.length > 0 || boomerangDataUrl) && (
             <div className="w-full space-y-2 border-t border-[#2B261F] pt-3">
               <div className="text-xs font-semibold uppercase tracking-wider text-amber-400 text-center">
-                Behind-the-Scenes ({btsPhotos.length}) included in QR
+                {boomerangDataUrl ? 'Boomerang GIF + ' : ''}
+                {btsPhotos.length > 0 ? `Behind-the-Scenes (${btsPhotos.length}) ` : ''}included in QR
               </div>
               <div className="flex items-center justify-center gap-2 overflow-x-auto pb-1">
+                {boomerangDataUrl && (
+                  <div className="relative shrink-0">
+                    <img
+                      src={boomerangDataUrl}
+                      alt="Animated Boomerang GIF"
+                      className="h-16 w-20 object-cover rounded-md border-2 border-amber-400"
+                    />
+                    <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/80 text-[9px] font-bold text-amber-300">
+                      GIF
+                    </span>
+                  </div>
+                )}
                 {btsPhotos.slice(0, 6).map((pose, idx) => (
                   <img
                     key={idx}

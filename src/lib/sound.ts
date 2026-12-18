@@ -104,3 +104,29 @@ export function playSuccessChime(enabled: boolean): void {
     osc.stop(start + 0.3);
   });
 }
+
+export function stopSpeaking(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+  } catch {
+    // ignore speech cancellation errors on restricted webviews
+  }
+}
+
+export function speakPrompt(text: string, enabled: boolean): void {
+  if (!enabled || !text) return;
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.rate = 1.05;
+    utterance.pitch = 1.0;
+    utterance.volume = 0.95;
+    utterance.lang = 'en-IN';
+    window.speechSynthesis.speak(utterance);
+  } catch {
+    // ignore speech synthesis errors silently
+  }
+}
+
