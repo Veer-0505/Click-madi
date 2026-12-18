@@ -292,13 +292,13 @@ export function OperatorModal({
             </p>
           </div>
           <div className="flex items-center gap-3">
-            {unlocked && onOpenRemoteAdmin && !config.kioskLocked && (
+            {unlocked && onOpenRemoteAdmin && (
               <button
                 type="button"
                 onClick={onOpenRemoteAdmin}
                 className="min-h-[48px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-sm font-bold flex items-center gap-2 whitespace-nowrap"
               >
-                <span>Remote Portal</span>
+                <span>Open Admin Portal</span>
                 <ExternalLink className="w-4 h-4" />
               </button>
             )}
@@ -801,12 +801,51 @@ export function OperatorModal({
                         <span className="text-xs text-[#A89F91]">Payment Gateway</span>
                         <select
                           value={draft.paymentGateway || 'mock'}
-                          onChange={(e) =>
-                            setDraft((d) => ({
-                              ...d,
-                              paymentGateway: e.target.value as KioskSettings['paymentGateway'],
-                            }))
-                          }
+                          onChange={async (e) => {
+                            const nextGw = e.target.value as KioskSettings['paymentGateway'];
+                            setDraft((d) => ({ ...d, paymentGateway: nextGw }));
+                            try {
+                              const patch: Partial<KioskSettings> = { paymentGateway: nextGw };
+                              if (nextGw === 'upi_direct' && draft.upiVpa?.trim()) {
+                                patch.upiVpa = draft.upiVpa.trim();
+                              }
+                              const res = await fetch('/api/admin/config', {
+                                method: 'PUT',
+                                headers: {
+                                  'Content-Type': 'application/json',
+                                  'x-operator-pin': verifiedPin,
+                                },
+                                body: JSON.stringify({ settings: patch }),
+                              });
+                              if (res.ok) {
+                                const updated = (await res.json()) as PublicKioskConfig;
+                                onConfigUpdated(updated);
+                                setDraft((d) => ({ ...d, paymentGateway: updated.paymentGateway }));
+                                setSaveMessage({
+                                  ok: true,
+                                  text: `Payment gateway locked to ${
+                                    nextGw === 'mock'
+                                      ? 'Sandbox Test Mode'
+                                      : nextGw === 'razorpay'
+                                        ? 'Razorpay UPI QR'
+                                        : 'Direct Merchant UPI VPA'
+                                  } until you change it.`,
+                                });
+                              } else {
+                                const err = (await res.json().catch(() => ({}))) as { error?: string };
+                                setDraft((d) => ({ ...d, paymentGateway: config.paymentGateway }));
+                                setSaveMessage({
+                                  ok: false,
+                                  text: err.error || 'Could not switch payment gateway',
+                                });
+                              }
+                            } catch {
+                              setSaveMessage({
+                                ok: false,
+                                text: 'Network error while saving payment gateway',
+                              });
+                            }
+                          }}
                           className="w-full h-11 px-3 rounded-xl bg-[#141311] border border-[#322E27]"
                         >
                           <option value="mock">Sandbox Test Mode (Instant QR)</option>

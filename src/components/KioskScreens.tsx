@@ -1023,6 +1023,7 @@ interface ThanksScreenProps {
   qrDataUrl: string;
   galleryUrl: string;
   previewDataUrl: string | null;
+  btsPhotos?: string[];
   secondsLeft: number;
   retentionHours: number;
   printerProfile?: PrinterProfile;
@@ -1034,6 +1035,7 @@ export function ThanksScreen({
   qrDataUrl,
   galleryUrl,
   previewDataUrl,
+  btsPhotos = [],
   secondsLeft,
   retentionHours,
   printerProfile = 'canon_selphy_cp1500',
@@ -1046,28 +1048,39 @@ export function ThanksScreen({
       <div className="flex-1 flex flex-col justify-center items-center lg:items-start text-center lg:text-left gap-5">
         <div className="flex items-center gap-2.5 text-emerald-400 text-lg font-semibold">
           <Check className="w-5 h-5" />
-          <span>Session Complete</span>
+          <span>Ready to Download</span>
         </div>
 
         <h2 className="font-display text-3xl sm:text-5xl font-extrabold text-balance">
-          Scan to Save on Your Phone
+          Scan to Download Your Photos
         </h2>
 
         <div className="flex flex-col sm:flex-row items-center gap-6 bg-[#191714] border border-[#2F2A23] p-6 rounded-2xl shadow-xl">
           <div className="bg-white p-4 rounded-xl shrink-0">
             {qrDataUrl ? (
-              <img src={qrDataUrl} alt="Scan to download photo" className="w-44 h-44 sm:w-52 sm:h-52" />
+              <img
+                src={qrDataUrl}
+                alt="Scan to download printed and behind-the-scenes photos"
+                className="w-44 h-44 sm:w-52 sm:h-52"
+              />
             ) : (
-              <div className="w-44 h-44 bg-stone-200 rounded-lg flex items-center justify-center text-stone-600 text-sm">
-                QR Unavailable
+              <div className="w-44 h-44 sm:w-52 sm:h-52 bg-stone-100 rounded-lg flex flex-col items-center justify-center gap-3 text-stone-700 text-sm font-medium">
+                <div className="w-8 h-8 border-4 border-amber-500 border-t-transparent rounded-full animate-spin" />
+                <span>Generating QR...</span>
               </div>
             )}
           </div>
 
           <div className="space-y-3 text-left max-w-xs">
-            <div className="text-xl font-bold text-[#F5F2EB]">Mobile Download</div>
+            <div className="text-xl font-bold text-[#F5F2EB]">
+              Printed Photo{btsPhotos.length > 0 ? ' + Behind-the-Scenes' : ''}
+            </div>
             <p className="text-base text-[#B8B1A3] leading-relaxed">
-              Scan with your phone camera to open and download the full-resolution photo. Active for {retentionHours} hours.
+              Scan with your phone camera to download your printed photo
+              {btsPhotos.length > 0
+                ? ` and all ${btsPhotos.length} behind-the-scenes pose photos`
+                : ''}
+              . Active for {retentionHours} hours.
             </p>
             {galleryUrl && (
               <a
@@ -1114,13 +1127,32 @@ export function ThanksScreen({
         </div>
       </div>
 
-      {previewDataUrl && (
-        <div className="hidden md:flex flex-1 max-h-[540px] items-center justify-center bg-[#0B0A09] rounded-2xl border border-[#2B261F] p-6 shadow-2xl">
-          <img
-            src={previewDataUrl}
-            alt="Final Print"
-            className="max-h-[470px] max-w-full object-contain rounded-lg shadow-2xl"
-          />
+      {(previewDataUrl || btsPhotos.length > 0) && (
+        <div className="hidden md:flex flex-1 flex-col gap-4 max-h-[580px] items-center justify-center bg-[#0B0A09] rounded-2xl border border-[#2B261F] p-5 shadow-2xl">
+          {previewDataUrl && (
+            <img
+              src={previewDataUrl}
+              alt="Final Print"
+              className="max-h-[380px] max-w-full object-contain rounded-lg shadow-2xl"
+            />
+          )}
+          {btsPhotos.length > 0 && (
+            <div className="w-full space-y-2 border-t border-[#2B261F] pt-3">
+              <div className="text-xs font-semibold uppercase tracking-wider text-amber-400 text-center">
+                Behind-the-Scenes ({btsPhotos.length}) included in QR
+              </div>
+              <div className="flex items-center justify-center gap-2 overflow-x-auto pb-1">
+                {btsPhotos.slice(0, 6).map((pose, idx) => (
+                  <img
+                    key={idx}
+                    src={pose}
+                    alt={`Behind-the-scenes pose ${idx + 1}`}
+                    className="h-16 w-20 object-cover rounded-md border border-[#3A342B] shrink-0"
+                  />
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

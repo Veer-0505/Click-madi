@@ -135,7 +135,7 @@ export function transitionFlow(state: FlowState, action: FlowAction): FlowState 
       };
 
     case 'PRINT_SUCCESS':
-      if (state.screen !== 'PRINTING') return state;
+      if (state.screen !== 'PRINTING' && state.screen !== 'PREVIEW') return state;
       return {
         ...state,
         screen: 'THANKS',

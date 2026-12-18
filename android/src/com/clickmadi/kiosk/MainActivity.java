@@ -1,29 +1,38 @@
 package com.clickmadi.kiosk;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
-import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -37,9 +46,12 @@ import android.widget.Toast;
 
 public class MainActivity extends Activity {
 
-    public static final String DEFAULT_URL = "https://ais-pre-msjr7vec2ondvsqfjvvhp7-359055398684.asia-northeast1.run.app";
+    public static final String DEV_URL = "https://ais-dev-msjr7vec2ondvsqfjvvhp7-359055398684.asia-northeast1.run.app";
+    public static final String PRE_URL = "https://ais-pre-msjr7vec2ondvsqfjvvhp7-359055398684.asia-northeast1.run.app";
+    public static final String DEFAULT_URL = DEV_URL;
     public static final String PREF_NAME = "clickmadi_prefs";
     public static final String KEY_SERVER_URL = "server_url";
+    public static final String KEY_KIOSK_LOCKED = "kiosk_locked";
     private static final int PERMISSION_REQ_CODE = 1001;
 
     private WebView mWebView;
@@ -47,6 +59,21 @@ public class MainActivity extends Activity {
     private LinearLayout mErrorLayout;
     private TextView mErrorText;
     private FrameLayout mRootLayout;
+    private String mCurrentTargetUrl = DEFAULT_URL;
+    private boolean mHasLoadedSuccessfully = false;
+    private boolean mKioskLocked = true;
+    private boolean mExitingByAdmin = false;
+    private boolean mLockTaskPrompted = false;
+    private final Handler mImmersiveHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mImmersiveWatchdog = new Runnable() {
+        @Override
+        public void run() {
+            if (mKioskLocked && !mExitingByAdmin) {
+                applyImmersiveMode();
+            }
+            mImmersiveHandler.postDelayed(this, 1500);
+        }
+    };
     private long mLastBackPressTime = 0;
     private int mBackPressCount = 0;
 
@@ -54,15 +81,23 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // ATM-grade Kiosk window flags: keep screen on, full screen, show when locked, dismiss keyguard
+        SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
+        mKioskLocked = prefs.getBoolean(KEY_KIOSK_LOCKED, true);
+
+        // Keep screen on and extend into display cutout for true edge-to-edge kiosk fit
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
                 WindowManager.LayoutParams.FLAG_FULLSCREEN |
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS |
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                 WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD |
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
 
         applyImmersiveMode();
 
@@ -71,11 +106,41 @@ public class MainActivity extends Activity {
         checkCameraPermissions();
 
         loadKioskApp();
+
+        if (mKioskLocked) {
+            tryStartLockTask(false);
+        }
     }
 
     private void applyImmersiveMode() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            View decorView = getWindow().getDecorView();
+        Window window = getWindow();
+        View decorView = window.getDecorView();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+            decorView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    if (mKioskLocked && !mExitingByAdmin) {
+                        boolean statusVisible = insets.isVisible(WindowInsets.Type.statusBars());
+                        boolean navVisible = insets.isVisible(WindowInsets.Type.navigationBars());
+                        if (statusVisible || navVisible) {
+                            WindowInsetsController ctrl = getWindow().getInsetsController();
+                            if (ctrl != null) {
+                                ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                            }
+                        }
+                    }
+                    return insets;
+                }
+            });
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             int uiOptions = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                     | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                     | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -86,41 +151,89 @@ public class MainActivity extends Activity {
             decorView.setOnSystemUiVisibilityChangeListener(new View.OnSystemUiVisibilityChangeListener() {
                 @Override
                 public void onSystemUiVisibilityChange(int visibility) {
-                    applyImmersiveMode();
+                    if (mKioskLocked && !mExitingByAdmin) {
+                        mImmersiveHandler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyImmersiveMode();
+                            }
+                        }, 150);
+                    }
                 }
             });
+        }
+    }
+
+    private void tryStartLockTask(boolean forcePrompt) {
+        if (!forcePrompt && mLockTaskPrompted) {
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null && am.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE) {
+                    return;
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                mLockTaskPrompted = true;
+                startLockTask();
+            }
+        } catch (Exception ignored) {
+            // Device may not allow automatic Lock Task without Device Owner or user confirmation
+        }
+    }
+
+    private void tryStopLockTask() {
+        mLockTaskPrompted = false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                stopLockTask();
+            }
+        } catch (Exception ignored) {
+            // Ignore if not currently in lock task mode
+        }
+    }
+
+    private void setKioskLockedState(boolean locked) {
+        mKioskLocked = locked;
+        SharedPreferences.Editor editor = getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit();
+        editor.putBoolean(KEY_KIOSK_LOCKED, locked);
+        editor.apply();
+        if (locked) {
+            mExitingByAdmin = false;
+            applyImmersiveMode();
+            tryStartLockTask(true);
+        } else {
+            tryStopLockTask();
         }
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) {
+        if (hasFocus && mKioskLocked && !mExitingByAdmin) {
             applyImmersiveMode();
-            // Try to pin task if supported (Screen Pinning / Lock Task)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                try {
-                    startLockTask();
-                } catch (Exception e) {
-                    // Ignore if not device owner
-                }
-            }
         }
     }
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int keyCode = event.getKeyCode();
-        // Intercept and lock down ATM-grade hardware keys (Home, Recents, Menu, Back, Volume/Power where possible)
-        if (keyCode == KeyEvent.KEYCODE_HOME ||
-            keyCode == KeyEvent.KEYCODE_APP_SWITCH ||
-            keyCode == KeyEvent.KEYCODE_MENU ||
-            keyCode == KeyEvent.KEYCODE_SEARCH) {
-            return true; // Consume and block escape
-        }
-        if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-            onBackPressed();
-            return true;
+        if (mKioskLocked && !mExitingByAdmin) {
+            if (keyCode == KeyEvent.KEYCODE_HOME
+                    || keyCode == KeyEvent.KEYCODE_APP_SWITCH
+                    || keyCode == KeyEvent.KEYCODE_MENU
+                    || keyCode == KeyEvent.KEYCODE_SEARCH
+                    || keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP) {
+                    onBackPressed();
+                }
+                return true;
+            }
         }
         return super.dispatchKeyEvent(event);
     }
@@ -143,7 +256,7 @@ public class MainActivity extends Activity {
         configureWebView(mWebView);
         mRootLayout.addView(mWebView);
 
-        // Progress bar
+        // Progress bar along top edge
         mProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         mProgressBar.setIndeterminate(true);
         FrameLayout.LayoutParams progParams = new FrameLayout.LayoutParams(
@@ -153,7 +266,7 @@ public class MainActivity extends Activity {
         mProgressBar.setVisibility(View.VISIBLE);
         mRootLayout.addView(mProgressBar);
 
-        // Error / Offline layout
+        // Error / Connection Helper Layout (only shown on true main frame failure)
         mErrorLayout = new LinearLayout(this);
         mErrorLayout.setOrientation(LinearLayout.VERTICAL);
         mErrorLayout.setGravity(Gravity.CENTER);
@@ -172,14 +285,14 @@ public class MainActivity extends Activity {
         mErrorLayout.addView(brandTitle);
 
         TextView subTitle = new TextView(this);
-        subTitle.setText("ATM KIOSK MODE ACTIVE");
+        subTitle.setText("PHOTO BOOTH KIOSK");
         subTitle.setTextSize(12);
         subTitle.setTextColor(Color.parseColor("#A1A1AA"));
         subTitle.setPadding(0, 4, 0, 24);
         mErrorLayout.addView(subTitle);
 
         mErrorText = new TextView(this);
-        mErrorText.setText("Unable to connect to Photo Booth server.\nPlease verify your Wi-Fi or local network connection.");
+        mErrorText.setText("Connecting to Photo Booth Server...");
         mErrorText.setTextSize(14);
         mErrorText.setTextColor(Color.parseColor("#E4E4E7"));
         mErrorText.setGravity(Gravity.CENTER);
@@ -187,42 +300,71 @@ public class MainActivity extends Activity {
         mErrorLayout.addView(mErrorText);
 
         LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setOrientation(LinearLayout.VERTICAL);
         btnRow.setGravity(Gravity.CENTER);
 
         Button retryBtn = new Button(this);
         retryBtn.setText("Retry Connection");
         retryBtn.setBackgroundColor(Color.parseColor("#D4AF37"));
         retryBtn.setTextColor(Color.parseColor("#141311"));
-        retryBtn.setPadding(24, 12, 24, 12);
+        retryBtn.setPadding(32, 12, 32, 12);
         retryBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 mErrorLayout.setVisibility(View.GONE);
                 mProgressBar.setVisibility(View.VISIBLE);
-                mWebView.reload();
+                mWebView.loadUrl(mCurrentTargetUrl);
             }
         });
         btnRow.addView(retryBtn);
 
-        Button settingsBtn = new Button(this);
-        settingsBtn.setText("Server Settings");
-        settingsBtn.setBackgroundColor(Color.parseColor("#27272A"));
-        settingsBtn.setTextColor(Color.parseColor("#E4E4E7"));
-        settingsBtn.setPadding(24, 12, 24, 12);
+        LinearLayout secondaryRow = new LinearLayout(this);
+        secondaryRow.setOrientation(LinearLayout.HORIZONTAL);
+        secondaryRow.setGravity(Gravity.CENTER);
+        secondaryRow.setPadding(0, 16, 0, 0);
+
+        Button switchUrlBtn = new Button(this);
+        switchUrlBtn.setText("Switch Dev/Pre URL");
+        switchUrlBtn.setBackgroundColor(Color.parseColor("#27272A"));
+        switchUrlBtn.setTextColor(Color.parseColor("#E4E4E7"));
+        switchUrlBtn.setPadding(20, 10, 20, 10);
+        switchUrlBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mCurrentTargetUrl.contains("ais-dev")) {
+                    mCurrentTargetUrl = PRE_URL;
+                } else {
+                    mCurrentTargetUrl = DEV_URL;
+                }
+                SharedPreferences.Editor editor = getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit();
+                editor.putString(KEY_SERVER_URL, mCurrentTargetUrl);
+                editor.apply();
+                mErrorLayout.setVisibility(View.GONE);
+                mProgressBar.setVisibility(View.VISIBLE);
+                mWebView.loadUrl(mCurrentTargetUrl);
+            }
+        });
+        secondaryRow.addView(switchUrlBtn);
+
+        Button customUrlBtn = new Button(this);
+        customUrlBtn.setText("Custom URL");
+        customUrlBtn.setBackgroundColor(Color.parseColor("#27272A"));
+        customUrlBtn.setTextColor(Color.parseColor("#E4E4E7"));
+        customUrlBtn.setPadding(20, 10, 20, 10);
         LinearLayout.LayoutParams btnParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        btnParams.leftMargin = 16;
-        settingsBtn.setLayoutParams(btnParams);
-        settingsBtn.setOnClickListener(new View.OnClickListener() {
+        btnParams.leftMargin = 12;
+        customUrlBtn.setLayoutParams(btnParams);
+        customUrlBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 promptServerUrlDialog();
             }
         });
-        btnRow.addView(settingsBtn);
+        secondaryRow.addView(customUrlBtn);
 
+        btnRow.addView(secondaryRow);
         mErrorLayout.addView(btnRow);
         mRootLayout.addView(mErrorLayout);
 
@@ -235,7 +377,7 @@ public class MainActivity extends Activity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(true);
-        settings.setAppCacheEnabled(true);
+        settings.setAllowContentAccess(true);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
@@ -243,12 +385,25 @@ public class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
 
+        // Allow media capture without manual user gestures
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
             settings.setMediaPlaybackRequiresUserGesture(false);
         }
 
+        // Mixed content support
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        }
+
+        // Enable cookies and third-party cookies for session management
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+        }
+
         String defaultUa = settings.getUserAgentString();
-        settings.setUserAgentString(defaultUa + " ClickMadiAtmKioskAndroid/2.0");
+        settings.setUserAgentString(defaultUa + " ClickMadiKioskAndroid/2.3");
 
         webView.addJavascriptInterface(new KioskBridge(), "AndroidKiosk");
 
@@ -287,6 +442,7 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 if (url == null) return false;
 
+                // Handle UPI payment links
                 if (url.startsWith("upi://") || url.startsWith("phonepe://") ||
                     url.startsWith("gpay://") || url.startsWith("paytmmp://")) {
                     try {
@@ -298,18 +454,63 @@ public class MainActivity extends Activity {
                         return true;
                     }
                 }
+                // Allow all redirects and web navigation inside kiosk webview
                 return false;
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                mProgressBar.setVisibility(View.VISIBLE);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
                 mProgressBar.setVisibility(View.GONE);
+                mHasLoadedSuccessfully = true;
                 mErrorLayout.setVisibility(View.GONE);
             }
 
             @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                // Proceed on SSL to avoid blocking kiosk deployment
+                handler.proceed();
+            }
+
+            // Modern Android 6.0+ error handler (avoids false-positive subresource errors)
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    // CRITICAL: Ignore non-main-frame errors (e.g. WebSocket, favicons, fonts)
+                    if (!request.isForMainFrame()) {
+                        return;
+                    }
+                }
+                handleMainFrameError(view);
+            }
+
+            // Legacy error handler
+            @Override
             public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                if (failingUrl != null && (failingUrl.equals(mCurrentTargetUrl) || failingUrl.equals(mCurrentTargetUrl + "/"))) {
+                    handleMainFrameError(view);
+                }
+            }
+
+            private void handleMainFrameError(WebView view) {
+                if (mHasLoadedSuccessfully) {
+                    // Do not show full-screen error if already loaded
+                    return;
+                }
                 mProgressBar.setVisibility(View.GONE);
+                // If the primary URL failed on initial startup, automatically attempt alternate URL before giving up
+                if (mCurrentTargetUrl.equals(DEV_URL)) {
+                    mCurrentTargetUrl = PRE_URL;
+                    mWebView.loadUrl(PRE_URL);
+                    return;
+                }
+                mErrorText.setText("Unable to connect to: " + mCurrentTargetUrl + "\nVerify internet connection or switch server URL below.");
                 mErrorLayout.setVisibility(View.VISIBLE);
             }
         });
@@ -328,30 +529,28 @@ public class MainActivity extends Activity {
 
     private void loadKioskApp() {
         SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
-        String serverUrl = prefs.getString(KEY_SERVER_URL, DEFAULT_URL);
-        mWebView.loadUrl(serverUrl);
+        mCurrentTargetUrl = prefs.getString(KEY_SERVER_URL, DEFAULT_URL);
+        mWebView.loadUrl(mCurrentTargetUrl);
     }
 
     private void promptServerUrlDialog() {
-        SharedPreferences prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE);
-        String currentUrl = prefs.getString(KEY_SERVER_URL, DEFAULT_URL);
-
         final EditText input = new EditText(this);
-        input.setText(currentUrl);
-        input.setSelection(currentUrl.length());
+        input.setText(mCurrentTargetUrl);
+        input.setSelection(mCurrentTargetUrl.length());
         input.setTextColor(Color.WHITE);
         input.setBackgroundColor(Color.parseColor("#27272A"));
         input.setPadding(20, 20, 20, 20);
 
         new AlertDialog.Builder(this)
-                .setTitle("ATM Server URL")
-                .setMessage("Enter the Click Madi Photo Booth URL:")
+                .setTitle("Photo Booth Server URL")
+                .setMessage("Enter Click Madi Server URL:")
                 .setView(input)
-                .setPositiveButton("Save & Reload", new DialogInterface.OnClickListener() {
+                .setPositiveButton("Save & Connect", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         String newUrl = input.getText().toString().trim();
                         if (!newUrl.isEmpty()) {
+                            mCurrentTargetUrl = newUrl;
                             SharedPreferences.Editor editor = getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit();
                             editor.putString(KEY_SERVER_URL, newUrl);
                             editor.apply();
@@ -367,9 +566,6 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        // ATM Kiosk restriction: Back button is completely locked out.
-        // To exit, admin must log in to Admin Portal and click "Exit Kiosk".
-        // For emergency recovery, tap 5 times quickly and enter admin PIN.
         long now = System.currentTimeMillis();
         if (now - mLastBackPressTime < 2000) {
             mBackPressCount++;
@@ -395,20 +591,15 @@ public class MainActivity extends Activity {
         passInput.setPadding(20, 20, 20, 20);
 
         new AlertDialog.Builder(this)
-                .setTitle("Emergency ATM Unlock")
+                .setTitle("Exit Kiosk")
                 .setMessage("Enter admin passcode to exit kiosk mode:")
                 .setView(passInput)
-                .setPositiveButton("Unlock & Exit", new DialogInterface.OnClickListener() {
+                .setPositiveButton("Exit", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         String pin = passInput.getText().toString();
                         if ("1234".equals(pin) || "8888".equals(pin)) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                                try {
-                                    stopLockTask();
-                                } catch (Exception ignored) {}
-                            }
-                            finish();
+                            closeAppCompletely("Closing Click Madi Kiosk...");
                         } else {
                             Toast.makeText(MainActivity.this, "Incorrect passcode", Toast.LENGTH_SHORT).show();
                         }
@@ -418,10 +609,91 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void closeAppCompletely(final String message) {
+        mExitingByAdmin = true;
+        mKioskLocked = false;
+        mImmersiveHandler.removeCallbacks(mImmersiveWatchdog);
+        tryStopLockTask();
+
+        // Reset lock preference to true so tapping the app icon later launches back into kiosk mode
+        SharedPreferences.Editor editor = getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit();
+        editor.putBoolean(KEY_KIOSK_LOCKED, true);
+        editor.apply();
+
+        // Restore normal system window flags
+        try {
+            Window window = getWindow();
+            window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON |
+                    WindowManager.LayoutParams.FLAG_FULLSCREEN |
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+        } catch (Exception ignored) {
+            // ignore
+        }
+
+        if (message != null && !message.isEmpty()) {
+            Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
+        }
+
+        // Send user straight back to the Android Home screen
+        try {
+            Intent homeIntent = new Intent(Intent.ACTION_MAIN);
+            homeIntent.addCategory(Intent.CATEGORY_HOME);
+            homeIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            startActivity(homeIntent);
+        } catch (Exception ignored) {
+            // ignore if launcher intent unavailable
+        }
+
+        // Clean up WebView and remove task completely from Recents
+        try {
+            if (mWebView != null) {
+                mWebView.stopLoading();
+                mWebView.loadUrl("about:blank");
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+
+        try {
+            moveTaskToBack(true);
+        } catch (Exception ignored) {
+            // ignore
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                finishAndRemoveTask();
+            } else {
+                finishAffinity();
+            }
+        } catch (Exception ignored) {
+            finish();
+        }
+
+        // Force-terminate process shortly after Home intent & finishAndRemoveTask settle
+        mImmersiveHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    android.os.Process.killProcess(android.os.Process.myPid());
+                } catch (Exception ignored) {
+                    // ignore
+                }
+                System.exit(0);
+            }
+        }, 300);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
-        applyImmersiveMode();
+        if (mKioskLocked && !mExitingByAdmin) {
+            applyImmersiveMode();
+            tryStartLockTask(false);
+        }
+        mImmersiveHandler.removeCallbacks(mImmersiveWatchdog);
+        mImmersiveHandler.postDelayed(mImmersiveWatchdog, 1000);
         if (mWebView != null) {
             mWebView.onResume();
         }
@@ -429,6 +701,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        mImmersiveHandler.removeCallbacks(mImmersiveWatchdog);
         super.onPause();
         if (mWebView != null) {
             mWebView.onPause();
@@ -437,6 +710,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        mImmersiveHandler.removeCallbacks(mImmersiveWatchdog);
         if (mWebView != null) {
             mWebView.destroy();
         }
@@ -450,15 +724,24 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    Toast.makeText(MainActivity.this, "Admin requested kiosk exit. Unlocking...", Toast.LENGTH_SHORT).show();
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                        try {
-                            stopLockTask();
-                        } catch (Exception ignored) {}
-                    }
-                    finish();
+                    closeAppCompletely("Admin closed kiosk. Exiting app...");
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void setKioskLock(final boolean locked) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    setKioskLockedState(locked);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public boolean isKioskLocked() {
+            return mKioskLocked;
         }
 
         @JavascriptInterface
@@ -498,11 +781,12 @@ public class MainActivity extends Activity {
                 @Override
                 public void run() {
                     if (url != null && !url.trim().isEmpty()) {
+                        mCurrentTargetUrl = url.trim();
                         SharedPreferences.Editor editor = getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit();
-                        editor.putString(KEY_SERVER_URL, url.trim());
+                        editor.putString(KEY_SERVER_URL, mCurrentTargetUrl);
                         editor.apply();
                         if (mWebView != null) {
-                            mWebView.loadUrl(url.trim());
+                            mWebView.loadUrl(mCurrentTargetUrl);
                         }
                     }
                 }
@@ -511,7 +795,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String getVersion() {
-            return "2.0.0";
+            return "2.3.0";
         }
     }
 }

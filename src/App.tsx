@@ -205,12 +205,14 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   const [thanksCountdown, setThanksCountdown] = useState<number>(20);
 
   const [operatorOpen, setOperatorOpen] = useState(false);
+  const [kioskClosedByAdmin, setKioskClosedByAdmin] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenBlocked, setFullscreenBlocked] = useState(false);
   const [isPrintingActive, setIsPrintingActive] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const initializingRef = useRef<boolean>(false);
+  const paymentCheckInFlightRef = useRef<boolean>(false);
 
   const flowRef = useRef(flow);
   const activeSessionRef = useRef(activeSession);
@@ -431,6 +433,16 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     } catch {
       // ignore if wakeLock unsupported
     }
+    try {
+      const androidKiosk = (
+        window as unknown as {
+          AndroidKiosk?: { setKioskLock?: (locked: boolean) => void };
+        }
+      ).AndroidKiosk;
+      androidKiosk?.setKioskLock?.(true);
+    } catch {
+      // ignore if native bridge unavailable
+    }
   }, []);
 
   const exitKioskScreenLock = useCallback(async () => {
@@ -459,12 +471,23 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
       // ignore
     }
     try {
-      const androidKiosk = (window as unknown as { AndroidKiosk?: { exitKiosk?: () => void } }).AndroidKiosk;
+      const androidKiosk = (
+        window as unknown as {
+          AndroidKiosk?: { exitKiosk?: () => void };
+        }
+      ).AndroidKiosk;
       if (typeof androidKiosk?.exitKiosk === 'function') {
         androidKiosk.exitKiosk();
+        return;
       }
     } catch {
       // ignore
+    }
+    setKioskClosedByAdmin(true);
+    try {
+      window.close();
+    } catch {
+      // ignore if browser blocks window.close()
     }
   }, []);
 
@@ -1021,11 +1044,11 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
             );
           }
         } else if (cmd.type === 'TRIGGER_RETAKE') {
-          if (flowRef.current.screen === 'PREVIEW' && !flowRef.current.retakeUsed) {
+          if (flowRef.current.screen === 'PREVIEW') {
             handleRetakeRef.current();
           }
         } else if (cmd.type === 'FORCE_PRINT') {
-          if (flowRef.current.screen === 'PREVIEW' && previewDataUrlRef.current) {
+          if (flowRef.current.screen === 'PREVIEW') {
             handlePrintRef.current();
           }
         } else if (cmd.type === 'REPRINT_SESSION') {
@@ -1038,10 +1061,21 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
           const text = typeof cmd.payload?.announcement === 'string' ? cmd.payload.announcement : '';
           setConfig((prev) => ({ ...prev, announcement: text }));
         } else if (cmd.type === 'ENTER_KIOSK') {
+          setKioskClosedByAdmin(false);
           setConfig((prev) => ({ ...prev, kioskLocked: true }));
           setFullscreenBlocked(false);
+          try {
+            const androidKiosk = (
+              window as unknown as { AndroidKiosk?: { setKioskLock?: (locked: boolean) => void } }
+            ).AndroidKiosk;
+            androidKiosk?.setKioskLock?.(true);
+          } catch {
+            // ignore
+          }
           void enterKioskScreenLock();
         } else if (cmd.type === 'EXIT_KIOSK') {
+          resetAll();
+          setOperatorOpen(false);
           setConfig((prev) => ({ ...prev, kioskLocked: false }));
           void exitKioskScreenLock();
         } else if (cmd.type === 'TOGGLE_CAMERA_MONITOR') {
@@ -1119,9 +1153,12 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   const checkActivePaymentStatus = useCallback(async (manual = false) => {
     const s = activeSessionRef.current;
     if (!s || flowRef.current.screen !== 'PAYMENT') return;
+    if (paymentCheckInFlightRef.current && !manual) return;
+    paymentCheckInFlightRef.current = true;
     if (manual) setCheckingPayment(true);
     try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(s.id)}/payment-status`);
+      const url = `/api/sessions/${encodeURIComponent(s.id)}/payment-status${manual ? '?force=1' : ''}`;
+      const res = await fetch(url, { credentials: 'same-origin' });
       if (res.ok) {
         const data = (await res.json()) as { paid?: boolean; expired?: boolean };
         if (data.paid) {
@@ -1136,11 +1173,12 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     } catch {
       // ignore transient network check error
     } finally {
+      paymentCheckInFlightRef.current = false;
       if (manual) setCheckingPayment(false);
     }
   }, []);
 
-  // Payment countdown + server polling + immediate focus/visibility re-check
+  // Payment countdown + fast non-overlapping server polling + immediate focus/visibility/online re-check
   useEffect(() => {
     if (flow.screen !== 'PAYMENT' || operatorOpen) return;
     const deadlineMs = paymentExpiresAtMs ?? Date.now() + config.paymentTimeoutSeconds * 1000;
@@ -1159,7 +1197,7 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     const countdownTimer = setInterval(syncCountdown, 1000);
     const pollTimer = setInterval(() => {
       void checkActivePaymentStatus(false);
-    }, 2000);
+    }, 1800);
 
     const onReturnCheck = () => {
       if (document.visibilityState === 'visible') {
@@ -1169,12 +1207,14 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     };
 
     window.addEventListener('focus', onReturnCheck);
+    window.addEventListener('online', onReturnCheck);
     document.addEventListener('visibilitychange', onReturnCheck);
 
     return () => {
       clearInterval(countdownTimer);
       clearInterval(pollTimer);
       window.removeEventListener('focus', onReturnCheck);
+      window.removeEventListener('online', onReturnCheck);
       document.removeEventListener('visibilitychange', onReturnCheck);
     };
   }, [
@@ -1507,11 +1547,59 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     setFlow((prev) => transitionFlow(prev, { type: 'RETAKE' }));
   }, [activeSession, soundEnabled]);
 
+  const compressBtsDataUrl = useCallback((dataUrl: string): Promise<string> => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1280;
+          let width = img.naturalWidth || img.width;
+          let height = img.naturalHeight || img.height;
+          if (!width || !height) {
+            resolve(dataUrl);
+            return;
+          }
+          if (width > maxDim || height > maxDim) {
+            const scale = maxDim / Math.max(width, height);
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(dataUrl);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.82);
+          resolve(compressed.startsWith('data:image/') ? compressed : dataUrl);
+        } catch {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  }, []);
+
   const handlePrint = useCallback(async () => {
     playTapSound(soundEnabled);
+    const activePreview = previewDataUrl || printImageSrc || capturedPoses[0];
     setFlow((prev) => transitionFlow(prev, { type: 'PRINT_SUCCESS' }));
     playSuccessChime(soundEnabled);
-    const activePreview = previewDataUrl || printImageSrc || capturedPoses[0];
+
+    // Immediately show QR code if session already exists so guest doesn't wait
+    let finalUrl = galleryUrl;
+    if (activeSession?.galleryToken) {
+      finalUrl = `${window.location.origin}/g/${activeSession.galleryToken}`;
+      setGalleryUrl(finalUrl);
+      QRCode.toDataURL(finalUrl, { margin: 1, width: 320 })
+        .then((qr) => setGalleryQrDataUrl(qr))
+        .catch(() => {});
+    }
+
     if (!activePreview) return;
 
     const computed = getSessionPriceAndSheets(
@@ -1530,39 +1618,71 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         style,
         true
       );
+      if (sessionToUpload?.galleryToken) {
+        finalUrl = `${window.location.origin}/g/${sessionToUpload.galleryToken}`;
+        setGalleryUrl(finalUrl);
+        QRCode.toDataURL(finalUrl, { margin: 1, width: 320 })
+          .then((qr) => setGalleryQrDataUrl(qr))
+          .catch(() => {});
+      }
     }
 
-    let finalUrl = galleryUrl;
     if (sessionToUpload) {
-      try {
-        const res = await fetch(`/api/sessions/${sessionToUpload.id}/final`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'ClickMadi',
-          },
-          body: JSON.stringify({ dataUrl: previewDataUrl }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { mediaRemaining: number };
-          finalUrl = `${window.location.origin}/g/${sessionToUpload.galleryToken}`;
-          setGalleryUrl(finalUrl);
-          setConfig((prev) => ({ ...prev, mediaRemaining: data.mediaRemaining }));
+      const btsPhotos =
+        capturedPoses.length > 0
+          ? await Promise.all(capturedPoses.slice(0, 8).map((pose) => compressBtsDataUrl(pose)))
+          : [];
+      const payloadBody = JSON.stringify({ dataUrl: activePreview, btsPhotos });
+      const retryDelays = [0, 450, 1100];
+      for (const delay of retryDelays) {
+        if (delay > 0) {
+          await new Promise((r) => setTimeout(r, delay));
         }
-      } catch {
-        // continue gracefully
+        try {
+          const res = await fetch(`/api/sessions/${sessionToUpload.id}/final`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'ClickMadi',
+            },
+            credentials: 'same-origin',
+            body: payloadBody,
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              mediaRemaining: number;
+              galleryUrl?: string;
+              token?: string;
+            };
+            const resolvedUrl = `${window.location.origin}/g/${data.token || sessionToUpload.galleryToken}`;
+            finalUrl = resolvedUrl;
+            setGalleryUrl(resolvedUrl);
+            setConfig((prev) => ({ ...prev, mediaRemaining: data.mediaRemaining }));
+            break;
+          }
+          if (res.status >= 400 && res.status < 500) {
+            break;
+          }
+        } catch {
+          // retry on transient network error
+        }
       }
     }
 
     if (finalUrl) {
-      const qr = await QRCode.toDataURL(finalUrl, { margin: 1, width: 320 });
-      setGalleryQrDataUrl(qr);
+      try {
+        const qr = await QRCode.toDataURL(finalUrl, { margin: 1, width: 320 });
+        setGalleryQrDataUrl(qr);
+      } catch {
+        // ignore QR generation failure
+      }
     }
 
     if (
       config.printerProfile === 'canon_selphy_cp1500' &&
       config.selphyPrinterIp &&
-      config.selphyPrinterIp.trim().length > 0
+      config.selphyPrinterIp.trim().length > 0 &&
+      sessionToUpload?.galleryToken
     ) {
       try {
         void fetch('/api/print/selphy', {
@@ -1572,9 +1692,8 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
             'X-Requested-With': 'ClickMadi',
           },
           body: JSON.stringify({
-            dataUrl: previewDataUrl,
+            galleryToken: sessionToUpload.galleryToken,
             copies: copiesToPrint,
-            sessionId: sessionToUpload?.id,
           }),
         });
       } catch {
@@ -1583,6 +1702,8 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     }
   }, [
     activeSession,
+    capturedPoses,
+    compressBtsDataUrl,
     config.prices,
     config.printerProfile,
     config.selphyPrinterIp,
@@ -1591,6 +1712,7 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     flow.privateMode,
     galleryUrl,
     previewDataUrl,
+    printImageSrc,
     quantity,
     soundEnabled,
     style,
@@ -1905,12 +2027,14 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
                 <ThanksScreen
                   qrDataUrl={galleryQrDataUrl}
                   galleryUrl={galleryUrl}
-                  previewDataUrl={previewDataUrl}
+                  previewDataUrl={previewDataUrl || printImageSrc || capturedPoses[0] || null}
+                  btsPhotos={capturedPoses}
                   secondsLeft={thanksCountdown}
                   retentionHours={config.galleryRetentionHours}
                   printerProfile={config.printerProfile}
                   onPrintNow={() => {
-                    if (previewDataUrl) triggerPrintImage(previewDataUrl, sheetsCount);
+                    const src = previewDataUrl || printImageSrc || capturedPoses[0];
+                    if (src) triggerPrintImage(src, sheetsCount);
                   }}
                   onDone={resetAll}
                 />
@@ -1972,8 +2096,49 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         />
       )}
 
+      {/* Booth Closed Overlay (shown in browser/PWA when Admin clicks Exit Kiosk) */}
+      {kioskClosedByAdmin && (
+        <div className="no-print fixed inset-0 z-[95] bg-[#141311] flex items-center justify-center p-6">
+          <div className="w-full max-w-md bg-[#1C1A17] border border-[#342F27] rounded-2xl p-6 sm:p-8 space-y-5 shadow-2xl text-center">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-red-500/15 border border-red-400/40 flex items-center justify-center text-red-300">
+              <Lock className="w-7 h-7" />
+            </div>
+            <div className="space-y-2">
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#F5F2EB]">
+                Booth Closed
+              </h2>
+              <p className="text-sm sm:text-base text-[#B8B1A3] leading-relaxed">
+                Admin exited kiosk mode and closed the photo booth. You can close this window or reopen the booth below.
+              </p>
+            </div>
+            <div className="flex flex-col gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setKioskClosedByAdmin(false);
+                  void handleEnterKioskMode();
+                }}
+                className="w-full min-h-[56px] rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] font-extrabold text-lg transition-colors"
+              >
+                Reopen Booth in Kiosk Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenRemoteAdmin();
+                }}
+                className="w-full min-h-[48px] rounded-xl bg-[#26231E] hover:bg-[#322E27] border border-[#3A342B] text-[#F5F2EB] font-semibold text-sm transition-colors"
+              >
+                Open Admin Portal
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Kiosk Full-Screen Lock Shield: no local exit allowed — only Admin Portal (/admin -> Exit Kiosk) unlocks kiosk */}
-      {config.kioskLocked &&
+      {!kioskClosedByAdmin &&
+        config.kioskLocked &&
         !isEffectiveFullscreen &&
         !fullscreenBlocked &&
         !isPrintingActive &&

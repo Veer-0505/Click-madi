@@ -187,6 +187,20 @@ export function RemoteAdminPortal() {
   }>({ loading: false });
   const [confirmClearScope, setConfirmClearScope] = useState<'test_and_expired' | 'all' | null>(null);
   const [clearLoading, setClearLoading] = useState(false);
+  const [feedbackIsError, setFeedbackIsError] = useState(false);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string, isError = false, durationMs = 3500) => {
+    setFeedbackIsError(isError);
+    setCommandFeedback(message);
+    if (feedbackTimerRef.current) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setCommandFeedback(null);
+      setFeedbackIsError(false);
+    }, durationMs);
+  }, []);
 
   const isSignedIn = authStatus.authenticated || Boolean(token);
 
@@ -463,10 +477,15 @@ export function RemoteAdminPortal() {
   };
 
   const handleSignOut = async () => {
-    await fetch('/api/admin/logout', {
-      method: 'POST',
-      headers: getAdminHeaders(),
-    }).catch(() => {});
+    try {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+    } catch {
+      // ignore network errors on logout
+    }
     draftInitializedRef.current = false;
     setToken(null);
     setAuthStatus((prev) => ({ ...prev, authenticated: false }));
@@ -474,43 +493,92 @@ export function RemoteAdminPortal() {
 
   const sendCommand = async (type: RemoteCommandType, payload?: Record<string, unknown>) => {
     if (!isSignedIn) return;
-    setCommandFeedback(null);
-    const res = await fetch('/api/admin/command', {
-      method: 'POST',
-      headers: getAdminHeaders(true),
-      body: JSON.stringify({ type, payload }),
-    });
-    if (res.status === 401) {
-      handleSessionExpired();
-      return;
-    }
-    if (res.ok) {
-      setCommandFeedback(`Done: ${type.replaceAll('_', ' ')}`);
-      setTimeout(() => setCommandFeedback(null), 2800);
-      void loadOverview();
+    try {
+      const res = await fetch('/api/admin/command', {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ type, payload }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast(
+          type === 'EXIT_KIOSK'
+            ? 'Closing kiosk application...'
+            : `Done: ${type.replaceAll('_', ' ')}`,
+          false,
+          2800
+        );
+        void loadOverview();
+        if (type === 'EXIT_KIOSK') {
+          try {
+            const androidKiosk = (
+              window as unknown as { AndroidKiosk?: { exitKiosk?: () => void } }
+            ).AndroidKiosk;
+            if (typeof androidKiosk?.exitKiosk === 'function') {
+              setTimeout(() => androidKiosk.exitKiosk?.(), 250);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || `Command failed (${res.status})`, true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not reach kiosk server.', true, 4500);
     }
   };
 
-  const pushConfigPatch = async (settingsPatch: Partial<KioskSettings>, noticeText: string) => {
+  const pushConfigPatch = async (
+    settingsPatch: Partial<KioskSettings>,
+    noticeText: string,
+    clearDirty = false
+  ) => {
     if (!isSignedIn) return;
     setSaveNotice(null);
-    const res = await fetch('/api/admin/remote-config', {
-      method: 'PUT',
-      headers: getAdminHeaders(true),
-      body: JSON.stringify({ settings: settingsPatch }),
-    });
-    if (res.status === 401) {
-      handleSessionExpired();
-      return;
-    }
-    if (res.ok) {
-      draftDirtyRef.current = false;
-      setSaveNotice(noticeText);
-      void loadOverview(true);
-      setTimeout(() => setSaveNotice(null), 3500);
-    } else {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      setSaveNotice(errData.error || 'Failed to update settings');
+    try {
+      const res = await fetch('/api/admin/remote-config', {
+        method: 'PUT',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ settings: settingsPatch }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        const updatedConfig = (await res.json().catch(() => null)) as PublicKioskConfig | null;
+        if (clearDirty) {
+          draftDirtyRef.current = false;
+        }
+        if (updatedConfig) {
+          setOverview((prev) => (prev ? { ...prev, config: updatedConfig } : prev));
+          setDraft((prev) =>
+            draftDirtyRef.current && !clearDirty
+              ? { ...prev, ...settingsPatch }
+              : updatedConfig
+          );
+        }
+        setSaveNotice(noticeText);
+        showToast(noticeText, false, 3500);
+        void loadOverview(clearDirty || !draftDirtyRef.current);
+        setTimeout(() => setSaveNotice(null), 3500);
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        const msg = errData.error || 'Failed to update settings';
+        setSaveNotice(msg);
+        showToast(msg, true, 4500);
+      }
+    } catch {
+      showToast('Network error — failed to save settings.', true, 4500);
     }
   };
 
@@ -546,55 +614,135 @@ export function RemoteAdminPortal() {
             soundEnabled: draft.soundEnabled,
             outOfServiceMessage: draft.outOfServiceMessage,
           };
-    await pushConfigPatch(settingsPatch, 'Saved and synced to booth');
+    await pushConfigPatch(settingsPatch, 'Saved and synced to booth', true);
   };
 
   const handleResetMedia = async () => {
     if (!isSignedIn) return;
-    const res = await fetch('/api/admin/remote-reset-media', {
-      method: 'POST',
-      headers: getAdminHeaders(),
-    });
-    if (res.ok) void loadOverview(true);
+    try {
+      const res = await fetch('/api/admin/remote-reset-media', {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast('Paper counter reset to full capacity.');
+        void loadOverview(true);
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to reset paper counter.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not reset paper counter.', true, 4500);
+    }
   };
 
   const handleApprovePayment = async (paymentId: string) => {
     if (!isSignedIn) return;
-    await fetch(`/api/admin/payments/${paymentId}/confirm`, {
-      method: 'POST',
-      headers: getAdminHeaders(),
-    });
-    void loadOverview();
+    try {
+      const res = await fetch(`/api/admin/payments/${paymentId}/confirm`, {
+        method: 'POST',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast('Payment approved.');
+        void loadOverview();
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to approve payment.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not approve payment.', true, 4500);
+    }
   };
 
   const handleSimulatePayment = async (paymentId: string, scenario: 'success' | 'late') => {
     if (!isSignedIn) return;
-    await fetch(`/api/admin/payments/${paymentId}/simulate-test`, {
-      method: 'POST',
-      headers: getAdminHeaders(true),
-      body: JSON.stringify({ scenario }),
-    });
-    void loadOverview();
+    try {
+      const res = await fetch(`/api/admin/payments/${paymentId}/simulate-test`, {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ scenario }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast(`Simulated ${scenario} payment.`);
+        void loadOverview();
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to simulate payment.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not simulate payment.', true, 4500);
+    }
   };
 
   const handleRefundPayment = async (paymentId: string) => {
     if (!isSignedIn) return;
     const note = refundNotes[paymentId]?.trim() || 'Operator refund';
-    await fetch(`/api/admin/payments/${paymentId}/refund`, {
-      method: 'POST',
-      headers: getAdminHeaders(true),
-      body: JSON.stringify({ note }),
-    });
-    void loadOverview();
+    try {
+      const res = await fetch(`/api/admin/payments/${paymentId}/refund`, {
+        method: 'POST',
+        headers: getAdminHeaders(true),
+        credentials: 'same-origin',
+        body: JSON.stringify({ note }),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast('Payment marked as refunded.');
+        void loadOverview();
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to mark payment refunded.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not refund payment.', true, 4500);
+    }
   };
 
   const handleDeleteSession = async (sessionId: string) => {
     if (!isSignedIn) return;
-    await fetch(`/api/sessions/${sessionId}`, {
-      method: 'DELETE',
-      headers: getAdminHeaders(),
-    });
-    void loadOverview();
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`, {
+        method: 'DELETE',
+        headers: getAdminHeaders(),
+        credentials: 'same-origin',
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
+        return;
+      }
+      if (res.ok) {
+        showToast('Session deleted.');
+        void loadOverview();
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to delete session.', true, 4500);
+      }
+    } catch {
+      showToast('Network error — could not delete session.', true, 4500);
+    }
   };
 
   const handleClearData = async (scope: 'test_and_expired' | 'all') => {
@@ -604,22 +752,30 @@ export function RemoteAdminPortal() {
       const res = await fetch('/api/admin/clear-data', {
         method: 'POST',
         headers: getAdminHeaders(true),
+        credentials: 'same-origin',
         body: JSON.stringify({ scope }),
       });
       if (res.status === 401) {
         handleSessionExpired();
+        showToast('Session expired — please sign in again.', true);
         return;
       }
       if (res.ok) {
         setConfirmClearScope(null);
-        setCommandFeedback(
+        showToast(
           scope === 'all'
             ? 'All session & payment history cleared (settings preserved).'
-            : 'Cleaned old test & expired records.'
+            : 'Cleaned old test & expired records.',
+          false,
+          3500
         );
-        setTimeout(() => setCommandFeedback(null), 3500);
         void loadOverview(true);
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errData.error || 'Failed to clear data.', true, 4500);
       }
+    } catch {
+      showToast('Network error — could not clear data.', true, 4500);
     } finally {
       setClearLoading(false);
     }
@@ -1118,9 +1274,16 @@ export function RemoteAdminPortal() {
           </div>
         )}
 
-        {/* Notice Toast */}
+        {/* Notice Toast (fixed at top so visible on every tab and scroll position) */}
         {(commandFeedback || saveNotice) && (
-          <div className="px-4 py-3 rounded-xl bg-amber-400/15 border border-amber-400/40 text-sm text-amber-200 font-medium">
+          <div
+            role="status"
+            className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] sm:max-w-lg px-5 py-3 rounded-xl border text-sm font-semibold shadow-2xl backdrop-blur-md ${
+              feedbackIsError
+                ? 'bg-red-950/95 border-red-500/70 text-red-100'
+                : 'bg-[#1C1A17]/95 border-amber-400/60 text-amber-200'
+            }`}
+          >
             {commandFeedback || saveNotice}
           </div>
         )}
@@ -1586,7 +1749,7 @@ export function RemoteAdminPortal() {
                   <button
                     type="button"
                     onClick={() => void sendCommand('TRIGGER_RETAKE')}
-                    disabled={telemetry?.screen !== 'PREVIEW' || Boolean(telemetry?.retakeUsed)}
+                    disabled={telemetry?.screen !== 'PREVIEW'}
                     className="min-h-[48px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] disabled:opacity-45 text-[#F5F2EB] font-semibold text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap"
                   >
                     <RotateCcw className="w-4 h-4 shrink-0" />
@@ -1663,7 +1826,7 @@ export function RemoteAdminPortal() {
                     <Maximize2 className="w-4 h-4 shrink-0" />
                     <span>
                       {config?.kioskLocked
-                        ? 'Exit Kiosk Screen Lock (Admin Only)'
+                        ? 'Exit Kiosk & Close App (Admin Only)'
                         : 'Lock Booth Fixed to Screen'}
                     </span>
                   </button>
@@ -1836,21 +1999,45 @@ export function RemoteAdminPortal() {
                       desc: 'Simulates UPI QR payments, duplicate webhooks, and late-payment refund scenarios.',
                     },
                   ] as { id: PaymentGatewayMode; title: string; desc: string }[]
-                ).map((gw) => (
-                  <button
-                    key={gw.id}
-                    type="button"
-                    onClick={() => updateDraft((d) => ({ ...d, paymentGateway: gw.id }))}
-                    className={`p-4 rounded-xl border-2 text-left transition-colors ${
-                      draft.paymentGateway === gw.id
-                        ? 'border-amber-400 bg-[#25221C]'
-                        : 'border-[#2E2A24] bg-[#161512] hover:border-[#443E34]'
-                    }`}
-                  >
-                    <div className="font-bold text-base">{gw.title}</div>
-                    <div className="text-xs text-[#A89F91] mt-1 leading-relaxed">{gw.desc}</div>
-                  </button>
-                ))}
+                ).map((gw) => {
+                  const isSavedActive = config?.paymentGateway === gw.id;
+                  const isSelected = draft.paymentGateway === gw.id;
+                  return (
+                    <button
+                      key={gw.id}
+                      type="button"
+                      onClick={() => {
+                        setDraft((d) => ({ ...d, paymentGateway: gw.id }));
+                        const patch: Partial<KioskSettings> = { paymentGateway: gw.id };
+                        if (gw.id === 'upi_direct' && draft.upiVpa?.trim()) {
+                          patch.upiVpa = draft.upiVpa.trim();
+                        }
+                        const label =
+                          gw.id === 'mock'
+                            ? 'Sandbox Test Adapter saved & active until you change it'
+                            : gw.id === 'razorpay'
+                              ? 'Razorpay UPI QR saved & active until you change it'
+                              : 'Direct UPI VPA saved & active until you change it';
+                        void pushConfigPatch(patch, label);
+                      }}
+                      className={`p-4 rounded-xl border-2 text-left transition-colors ${
+                        isSelected
+                          ? 'border-amber-400 bg-[#25221C]'
+                          : 'border-[#2E2A24] bg-[#161512] hover:border-[#443E34]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-bold text-base">{gw.title}</div>
+                        {isSavedActive && (
+                          <span className="text-[11px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 shrink-0">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-[#A89F91] mt-1 leading-relaxed">{gw.desc}</div>
+                    </button>
+                  );
+                })}
               </div>
 
               {draft.paymentGateway === 'razorpay' && (
@@ -1877,12 +2064,26 @@ export function RemoteAdminPortal() {
                             const r = await fetch('/api/admin/razorpay-test', {
                               method: 'POST',
                               headers: getAdminHeaders(),
+                              credentials: 'same-origin',
                             });
-                            const data = (await r.json()) as { ok: boolean; message: string };
+                            if (r.status === 401) {
+                              handleSessionExpired();
+                              showToast('Session expired — please sign in again.', true);
+                              setRzpTestResult({ loading: false });
+                              return;
+                            }
+                            const data = (await r.json().catch(() => ({}))) as {
+                              ok?: boolean;
+                              message?: string;
+                              error?: string;
+                            };
                             setRzpTestResult({
                               loading: false,
-                              ok: data.ok,
-                              message: data.message,
+                              ok: Boolean(r.ok && data.ok),
+                              message:
+                                data.message ||
+                                data.error ||
+                                (r.ok ? 'Razorpay check complete.' : `Test failed (${r.status}).`),
                             });
                           } catch {
                             setRzpTestResult({
@@ -2962,12 +3163,41 @@ export function RemoteAdminPortal() {
                 </button>
               </div>
             </div>
-            <div className="flex-1 overflow-auto p-4 sm:p-6 bg-[#100F0E] flex items-center justify-center">
+            <div className="flex-1 overflow-auto p-4 sm:p-6 bg-[#100F0E] flex flex-col items-center gap-5">
               <img
                 src={`/api/gallery/${lightboxSession.galleryToken}/image`}
                 alt="Full resolution print"
-                className="max-h-[75vh] w-auto object-contain rounded-lg shadow-2xl"
+                className="max-h-[65vh] w-auto object-contain rounded-lg shadow-2xl"
               />
+              {(lightboxSession.btsCount || 0) > 0 && (
+                <div className="w-full border-t border-[#2E2A24] pt-4 space-y-3">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-amber-400">
+                    Behind-the-Scenes Photos ({lightboxSession.btsCount})
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    {Array.from({ length: lightboxSession.btsCount || 0 }).map((_, idx) => (
+                      <div
+                        key={idx}
+                        className="bg-[#1C1A17] border border-[#2E2A24] rounded-xl p-2 flex flex-col gap-2"
+                      >
+                        <img
+                          src={`/api/gallery/${lightboxSession.galleryToken}/bts/${idx}`}
+                          alt={`Behind-the-scenes pose ${idx + 1}`}
+                          className="w-full aspect-[4/3] object-cover rounded-md"
+                          loading="lazy"
+                        />
+                        <a
+                          href={`/api/gallery/${lightboxSession.galleryToken}/bts/${idx}?download=1`}
+                          download={`click-madi-${lightboxSession.galleryToken}-bts-${idx + 1}.jpg`}
+                          className="text-center text-xs font-semibold py-1.5 rounded-lg bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB]"
+                        >
+                          Download Pose {idx + 1}
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

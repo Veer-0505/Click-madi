@@ -1,14 +1,12 @@
 import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
-import { Eye, EyeOff, Lock, QrCode, ShieldCheck, X } from 'lucide-react';
-import { PWAInstallButton } from './PWAInstallButton';
+import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 
 interface AppLoginScreenProps {
   brandName: string;
   needsSetup: boolean;
   envManaged: boolean;
   onAuthenticated: () => void;
-  onOpenRemoteAdmin: () => void;
+  onOpenRemoteAdmin?: () => void;
 }
 
 export function AppLoginScreen({
@@ -16,18 +14,12 @@ export function AppLoginScreen({
   needsSetup,
   envManaged,
   onAuthenticated,
-  onOpenRemoteAdmin,
 }: AppLoginScreenProps) {
   const [passcode, setPasscode] = useState('');
   const [confirmPasscode, setConfirmPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [showPhoneQr, setShowPhoneQr] = useState(false);
-  const [phoneQrDataUrl, setPhoneQrDataUrl] = useState('');
-
-  const remoteAdminUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/admin` : '/admin';
 
   useEffect(() => {
     let active = true;
@@ -75,12 +67,6 @@ export function AppLoginScreen({
     };
   }, [onAuthenticated]);
 
-  useEffect(() => {
-    if (!showPhoneQr || phoneQrDataUrl) return;
-    void QRCode.toDataURL(remoteAdminUrl, { margin: 1, width: 260 })
-      .then((url) => setPhoneQrDataUrl(url))
-      .catch(() => {});
-  }, [phoneQrDataUrl, remoteAdminUrl, showPhoneQr]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,49 +214,6 @@ export function AppLoginScreen({
             </span>
           </button>
         </form>
-
-        {showPhoneQr && (
-          <div className="p-4 rounded-xl bg-[#141311] border border-[#322E27] space-y-3 text-center">
-            <div className="flex items-center justify-between text-xs text-[#A89F91]">
-              <span>Scan with Phone Camera</span>
-              <button
-                type="button"
-                onClick={() => setShowPhoneQr(false)}
-                className="min-h-[36px] min-w-[36px] rounded-lg bg-[#26231E] flex items-center justify-center text-[#F5F2EB]"
-                aria-label="Close QR"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            {phoneQrDataUrl && (
-              <img
-                src={phoneQrDataUrl}
-                alt="Phone Remote Portal QR"
-                className="w-44 h-44 mx-auto rounded-lg bg-white p-2"
-              />
-            )}
-            <div className="font-mono text-[11px] text-[#B8B1A3] break-all">{remoteAdminUrl}</div>
-          </div>
-        )}
-
-        <div className="pt-3 border-t border-[#2E2A24] flex flex-wrap items-center justify-between gap-2 text-sm">
-          <button
-            type="button"
-            onClick={() => setShowPhoneQr((v) => !v)}
-            className="min-h-[40px] text-[#A89F91] hover:text-[#F5F2EB] flex items-center gap-1.5"
-          >
-            <QrCode className="w-4 h-4 text-amber-400" />
-            <span>Phone QR</span>
-          </button>
-          <PWAInstallButton compact showGuideWhenUnavailable />
-          <button
-            type="button"
-            onClick={onOpenRemoteAdmin}
-            className="min-h-[40px] text-amber-400 hover:text-amber-300 font-semibold whitespace-nowrap"
-          >
-            Open Remote Portal
-          </button>
-        </div>
       </div>
     </div>
   );

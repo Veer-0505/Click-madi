@@ -36,6 +36,7 @@ const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const IMAGES_DIR = path.join(DATA_DIR, 'images');
 const STORE_PATH = path.join(DATA_DIR, 'store.json');
+const STORE_BACKUP_PATH = path.join(DATA_DIR, 'store.json.bak');
 const BOOTH_COOKIE_NAME = 'cm_booth_session';
 const ADMIN_COOKIE_NAME = 'cm_admin_session';
 const BOOT_AUTH_SECRET = crypto.randomBytes(32).toString('hex');
@@ -79,48 +80,70 @@ function loadStore(): PersistedStore {
       payments: [],
       activity: [],
     };
-    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf-8');
+    writeJsonAtomicSync(STORE_PATH, initial);
     return initial;
   }
-  try {
-    const raw = fs.readFileSync(STORE_PATH, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<PersistedStore>;
-    const mergedSettings: KioskSettings = {
-      ...DEFAULT_KIOSK_SETTINGS,
-      ...(parsed.settings || {}),
-      prices: {
-        ...DEFAULT_KIOSK_SETTINGS.prices,
-        ...(parsed.settings?.prices || {}),
-      },
-    };
-    if (mergedSettings.paymentGateway === 'upi_direct' && !mergedSettings.upiVpa.trim()) {
-      mergedSettings.paymentGateway = isRazorpayConfigured() ? 'razorpay' : 'mock';
+
+  const parseStoreFile = (filePath: string): PersistedStore | null => {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      if (!raw.trim()) return null;
+      const parsed = JSON.parse(raw) as Partial<PersistedStore>;
+      if (!parsed || typeof parsed !== 'object') return null;
+      const mergedSettings: KioskSettings = {
+        ...DEFAULT_KIOSK_SETTINGS,
+        ...(parsed.settings || {}),
+        prices: {
+          ...DEFAULT_KIOSK_SETTINGS.prices,
+          ...(parsed.settings?.prices || {}),
+        },
+      };
+      if (mergedSettings.paymentGateway === 'upi_direct' && !mergedSettings.upiVpa.trim()) {
+        mergedSettings.paymentGateway = isRazorpayConfigured() ? 'razorpay' : 'mock';
+      }
+      const adminSecret =
+        typeof parsed.adminSecret === 'string' && parsed.adminSecret.length >= 32
+          ? parsed.adminSecret
+          : crypto.randomBytes(32).toString('hex');
+      return {
+        settings: mergedSettings,
+        adminPasscodeHash: parsed.adminPasscodeHash,
+        adminSecret,
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+        payments: Array.isArray(parsed.payments) ? parsed.payments : [],
+        activity: Array.isArray(parsed.activity) ? parsed.activity : [],
+      };
+    } catch {
+      return null;
     }
-    const adminSecret =
-      typeof parsed.adminSecret === 'string' && parsed.adminSecret.length >= 32
-        ? parsed.adminSecret
-        : crypto.randomBytes(32).toString('hex');
-    const loaded: PersistedStore = {
-      settings: mergedSettings,
-      adminPasscodeHash: parsed.adminPasscodeHash,
-      adminSecret,
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      payments: Array.isArray(parsed.payments) ? parsed.payments : [],
-      activity: Array.isArray(parsed.activity) ? parsed.activity : [],
-    };
-    if (!parsed.adminSecret) {
-      fs.writeFileSync(STORE_PATH, JSON.stringify(loaded, null, 2), 'utf-8');
-    }
-    return loaded;
-  } catch {
-    return {
-      settings: { ...DEFAULT_KIOSK_SETTINGS },
-      adminSecret: crypto.randomBytes(32).toString('hex'),
-      sessions: [],
-      payments: [],
-      activity: [],
-    };
+  };
+
+  const primary = parseStoreFile(STORE_PATH);
+  if (primary) {
+    return primary;
   }
+
+  // Automatic crash recovery from rolling backup if primary store.json is corrupt
+  if (fs.existsSync(STORE_BACKUP_PATH)) {
+    const recovered = parseStoreFile(STORE_BACKUP_PATH);
+    if (recovered) {
+      console.warn('[ClickMadi] Recovered store from backup after primary store read failure.');
+      try {
+        writeJsonAtomicSync(STORE_PATH, recovered);
+      } catch {
+        // continue with recovered in-memory state
+      }
+      return recovered;
+    }
+  }
+
+  return {
+    settings: { ...DEFAULT_KIOSK_SETTINGS },
+    adminSecret: crypto.randomBytes(32).toString('hex'),
+    sessions: [],
+    payments: [],
+    activity: [],
+  };
 }
 
 let store: PersistedStore = loadStore();
@@ -159,10 +182,71 @@ function clearAuthFailures(req: Request): void {
   authFailureBuckets.delete(getClientKey(req));
 }
 
-function saveStore(): void {
+function writeJsonAtomicSync(targetPath: string, data: unknown): void {
   ensureStorageDirs();
-  fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf-8');
+  const payload = JSON.stringify(data);
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeFileSync(fd, payload, 'utf-8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  // Keep previous valid store as rolling backup before atomic replace
+  if (targetPath === STORE_PATH && fs.existsSync(STORE_PATH)) {
+    try {
+      const stat = fs.statSync(STORE_PATH);
+      if (stat.size > 2) {
+        fs.copyFileSync(STORE_PATH, STORE_BACKUP_PATH);
+      }
+    } catch {
+      // ignore backup copy failure so primary atomic rename still proceeds
+    }
+  }
+  fs.renameSync(tmpPath, targetPath);
 }
+
+let pendingStoreSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let storeDirty = false;
+
+function saveStore(): void {
+  if (pendingStoreSaveTimer) {
+    clearTimeout(pendingStoreSaveTimer);
+    pendingStoreSaveTimer = null;
+  }
+  storeDirty = false;
+  try {
+    writeJsonAtomicSync(STORE_PATH, store);
+  } catch (err) {
+    console.error('[ClickMadi] Atomic store save failed:', err);
+  }
+}
+
+function saveStoreSoon(delayMs = 250): void {
+  storeDirty = true;
+  if (pendingStoreSaveTimer) return;
+  pendingStoreSaveTimer = setTimeout(() => {
+    pendingStoreSaveTimer = null;
+    if (storeDirty) {
+      saveStore();
+    }
+  }, delayMs);
+}
+
+const flushOnShutdown = () => {
+  if (storeDirty) {
+    saveStore();
+  }
+};
+process.once('SIGINT', () => {
+  flushOnShutdown();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  flushOnShutdown();
+  process.exit(0);
+});
 
 function hashPasscode(passcode: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -421,6 +505,64 @@ function resolveImagePath(token: string): string | null {
   return resolved;
 }
 
+function resolveBtsImagePath(
+  token: string,
+  index: number,
+  ext: 'jpg' | 'png' | 'webp' = 'jpg'
+): string | null {
+  if (!/^[a-f0-9]+$/i.test(token)) return null;
+  if (!Number.isInteger(index) || index < 0 || index >= 12) return null;
+  const safeExt = ext === 'png' || ext === 'webp' ? ext : 'jpg';
+  const resolved = path.resolve(IMAGES_DIR, `${token}-bts-${index}.${safeExt}`);
+  if (!resolved.startsWith(IMAGES_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function findBtsFile(
+  token: string,
+  index: number
+): { filePath: string; ext: 'jpg' | 'png' | 'webp'; mime: string } | null {
+  const candidates: Array<{ ext: 'jpg' | 'png' | 'webp'; mime: string }> = [
+    { ext: 'jpg', mime: 'image/jpeg' },
+    { ext: 'png', mime: 'image/png' },
+    { ext: 'webp', mime: 'image/webp' },
+  ];
+  for (const c of candidates) {
+    const p = resolveBtsImagePath(token, index, c.ext);
+    if (p && fs.existsSync(p)) {
+      return { filePath: p, ext: c.ext, mime: c.mime };
+    }
+  }
+  return null;
+}
+
+function findBtsFiles(token: string, maxCount = 12): Array<{ index: number; filePath: string; ext: 'jpg' | 'png' | 'webp'; mime: string }> {
+  const results: Array<{ index: number; filePath: string; ext: 'jpg' | 'png' | 'webp'; mime: string }> = [];
+  for (let i = 0; i < maxCount; i++) {
+    const found = findBtsFile(token, i);
+    if (found) results.push({ index: i, ...found });
+  }
+  return results;
+}
+
+function deleteSessionImages(token: string): void {
+  const mainPath = resolveImagePath(token);
+  if (mainPath && fs.existsSync(mainPath)) {
+    try {
+      fs.unlinkSync(mainPath);
+    } catch {
+      // ignore
+    }
+  }
+  for (const bts of findBtsFiles(token)) {
+    try {
+      fs.unlinkSync(bts.filePath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
@@ -497,8 +639,12 @@ function markPaymentPaid(
   source: string
 ): { session: KioskSession | undefined; latePayment: boolean } {
   const session = store.sessions.find((s) => s.id === payment.sessionId);
-  if (payment.status === 'paid') {
-    return { session, latePayment: false };
+  if (
+    payment.status === 'paid' ||
+    payment.status === 'needs_refund' ||
+    payment.status === 'refunded'
+  ) {
+    return { session, latePayment: payment.status === 'needs_refund' };
   }
 
   const nowIso = new Date().toISOString();
@@ -508,8 +654,7 @@ function markPaymentPaid(
   const isCancelledOrClosed =
     session?.status === 'cancelled' ||
     session?.status === 'printed' ||
-    session?.status === 'refunded' ||
-    payment.status === 'refunded';
+    session?.status === 'refunded';
 
   const isExpired =
     source === 'sandbox_late' ||
@@ -574,15 +719,9 @@ function purgeExpiredImagesAndOrders(): void {
 
   for (const session of store.sessions) {
     if (session.hasImage && new Date(session.expiresAt).getTime() <= now) {
-      const imgPath = resolveImagePath(session.galleryToken);
-      if (imgPath && fs.existsSync(imgPath)) {
-        try {
-          fs.unlinkSync(imgPath);
-        } catch {
-          // ignore
-        }
-      }
+      deleteSessionImages(session.galleryToken);
       session.hasImage = false;
+      session.btsCount = 0;
       changed = true;
     }
   }
@@ -748,7 +887,16 @@ async function startServer() {
         (typeof orderEntity?.id === 'string' && orderEntity.id) ||
         (typeof paymentEntity?.order_id === 'string' ? paymentEntity.order_id : '') ||
         (typeof paymentEntity?.qr_code_id === 'string' ? paymentEntity.qr_code_id : '');
-      const amountPaise = typeof paymentEntity?.amount === 'number' ? paymentEntity.amount : 0;
+      const amountPaise =
+        typeof paymentEntity?.amount === 'number'
+          ? paymentEntity.amount
+          : typeof qrEntity?.payments_amount_received === 'number'
+            ? qrEntity.payments_amount_received
+            : typeof plinkEntity?.amount_paid === 'number'
+              ? plinkEntity.amount_paid
+              : typeof orderEntity?.amount_paid === 'number'
+                ? orderEntity.amount_paid
+                : 0;
 
       if (!gatewayPaymentId) {
         res.status(400).json({ error: 'Missing payment id' });
@@ -764,23 +912,35 @@ async function startServer() {
         return;
       }
 
-      const notes = (paymentEntity?.notes || qrEntity?.notes || {}) as Record<string, unknown>;
+      const notes = (
+        paymentEntity?.notes ||
+        qrEntity?.notes ||
+        plinkEntity?.notes ||
+        orderEntity?.notes ||
+        {}
+      ) as Record<string, unknown>;
       const sessionIdFromNotes = typeof notes.session_id === 'string' ? notes.session_id : '';
-      const payment = store.payments.find(
-        (p) => (qrId && p.orderId === qrId) || (sessionIdFromNotes && p.sessionId === sessionIdFromNotes)
-      );
+      // Prefer exact order/QR/link ID match first, then fall back to the newest matching session payment
+      const payment =
+        (qrId ? store.payments.find((p) => p.orderId === qrId) : undefined) ||
+        (sessionIdFromNotes
+          ? store.payments.find(
+              (p) => p.sessionId === sessionIdFromNotes && p.status === 'pending'
+            ) || store.payments.find((p) => p.sessionId === sessionIdFromNotes)
+          : undefined);
 
       if (!payment) {
         res.status(404).json({ error: 'Matching payment order not found' });
         return;
       }
 
-      if (Math.round(payment.amountInr * 100) !== amountPaise) {
+      if (amountPaise > 0 && Math.round(payment.amountInr * 100) !== amountPaise) {
         pushActivity(
           'payment_mismatch',
           `Webhook amount mismatch: expected ₹${payment.amountInr}, got ₹${amountPaise / 100}`,
           payment.sessionId
         );
+        saveStoreSoon();
         res.status(400).json({ error: 'Amount mismatch' });
         return;
       }
@@ -1238,20 +1398,22 @@ async function startServer() {
         (sid
           ? store.payments.find((p) => p.sessionId === sid && p.status === 'pending')
           : undefined) || store.payments.find((p) => p.status === 'pending');
-      if (payment) {
-        markPaymentPaid(payment, `remote_${crypto.randomBytes(4).toString('hex')}`, 'remote_operator');
-        pushActivity('remote_command', `Remote operator confirmed payment`);
-        res.json({
-          ok: true,
-          command: {
-            id: crypto.randomUUID(),
-            type,
-            payload,
-            issuedAt: new Date().toISOString(),
-          },
-        });
+      if (!payment) {
+        res.status(404).json({ ok: false, error: 'No pending payment found to approve.' });
         return;
       }
+      markPaymentPaid(payment, `remote_${crypto.randomBytes(4).toString('hex')}`, 'remote_operator');
+      pushActivity('remote_command', `Remote operator confirmed payment`);
+      res.json({
+        ok: true,
+        command: {
+          id: crypto.randomUUID(),
+          type,
+          payload,
+          issuedAt: new Date().toISOString(),
+        },
+      });
+      return;
     }
 
     if (type === 'REPRINT_SESSION') {
@@ -1318,7 +1480,7 @@ async function startServer() {
       try {
         if (fs.existsSync(IMAGES_DIR)) {
           for (const file of fs.readdirSync(IMAGES_DIR)) {
-            if (file.endsWith('.png')) {
+            if (/\.(png|jpe?g|webp)$/i.test(file)) {
               fs.unlinkSync(path.join(IMAGES_DIR, file));
             }
           }
@@ -1367,14 +1529,16 @@ async function startServer() {
       return true;
     });
 
-    // Clean orphaned image files not belonging to any kept session
-    const activeImageNames = new Set(
-      store.sessions.filter((s) => s.hasImage).map((s) => `${s.galleryToken}.png`)
+    // Clean orphaned image files (main prints and BTS captures) not belonging to any kept session
+    const activeTokens = new Set(
+      store.sessions.filter((s) => s.hasImage).map((s) => s.galleryToken.toLowerCase())
     );
     try {
       if (fs.existsSync(IMAGES_DIR)) {
         for (const file of fs.readdirSync(IMAGES_DIR)) {
-          if (file.endsWith('.png') && !activeImageNames.has(file)) {
+          if (!/\.(png|jpe?g|webp)$/i.test(file)) continue;
+          const tokenMatch = /^([a-f0-9]+)(?:-bts-\d+)?\.(?:png|jpe?g|webp)$/i.exec(file);
+          if (!tokenMatch || !activeTokens.has(tokenMatch[1].toLowerCase())) {
             fs.unlinkSync(path.join(IMAGES_DIR, file));
           }
         }
@@ -1697,6 +1861,16 @@ async function startServer() {
         expiresAt: expiresAt.toISOString(),
       };
 
+      // Expire & best-effort close any stale pending payments on this session so guest never pays two active QRs
+      for (const old of store.payments) {
+        if (old.sessionId === session.id && old.status === 'pending') {
+          old.status = 'expired';
+          if (old.gateway === 'razorpay' && isRazorpayConfigured()) {
+            void getPaymentGateway('razorpay').closeQrCode?.(old.orderId);
+          }
+        }
+      }
+
       store.payments.unshift(payment);
       if (store.payments.length > 300) {
         store.payments = store.payments.slice(0, 300);
@@ -1820,8 +1994,8 @@ async function startServer() {
       res.status(404).json({ error: 'Payment not found' });
       return;
     }
-    if (payment.status === 'paid') {
-      res.json({ ok: true, alreadyPaid: true });
+    if (payment.status === 'paid' || payment.status === 'needs_refund' || payment.status === 'refunded') {
+      res.json({ ok: true, alreadyPaid: payment.status === 'paid' });
       return;
     }
     const razorpayOrderId =
@@ -2114,16 +2288,22 @@ async function startServer() {
 </html>`);
   });
 
+  const inFlightPaymentChecks = new Map<string, Promise<void>>();
+  const lastPaymentCheckAt = new Map<string, number>();
+
   app.get('/api/sessions/:id/payment-status', requireBoothOrAdminAuth, async (req, res) => {
     const session = store.sessions.find((s) => s.id === req.params.id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
-    const payment = store.payments.find((p) => p.sessionId === session.id);
+    const payment =
+      (session.paymentId ? store.payments.find((p) => p.id === session.paymentId) : undefined) ||
+      store.payments.find((p) => p.sessionId === session.id);
     const withinGrace = payment
       ? Date.now() <= new Date(payment.expiresAt).getTime() + 5 * 60 * 1000
       : false;
+    const forceCheck = req.query.force === '1';
 
     if (
       payment &&
@@ -2131,14 +2311,41 @@ async function startServer() {
       payment.gateway === 'razorpay' &&
       isRazorpayConfigured()
     ) {
-      try {
-        const adapter = getPaymentGateway('razorpay');
-        const check = await adapter.checkOrderStatus?.(payment.orderId);
-        if (check?.paid && check.gatewayPaymentId) {
-          markPaymentPaid(payment, check.gatewayPaymentId, 'razorpay_poll');
-        }
-      } catch {
-        // ignore transient poll error
+      const now = Date.now();
+      const lastCheck = lastPaymentCheckAt.get(payment.orderId) || 0;
+      const inFlight = inFlightPaymentChecks.get(payment.orderId);
+      if (inFlight) {
+        await inFlight;
+      } else if (forceCheck || now - lastCheck >= 1500) {
+        lastPaymentCheckAt.set(payment.orderId, now);
+        const task = (async () => {
+          try {
+            const adapter = getPaymentGateway('razorpay');
+            const check = await adapter.checkOrderStatus?.(payment.orderId);
+            if (check?.paid && check.gatewayPaymentId) {
+              if (
+                typeof check.amountInr === 'number' &&
+                check.amountInr > 0 &&
+                Math.round(check.amountInr * 100) !== Math.round(payment.amountInr * 100)
+              ) {
+                pushActivity(
+                  'payment_mismatch',
+                  `Poll amount mismatch: expected ₹${payment.amountInr}, got ₹${check.amountInr}`,
+                  payment.sessionId
+                );
+                saveStoreSoon();
+                return;
+              }
+              markPaymentPaid(payment, check.gatewayPaymentId, 'razorpay_poll');
+            }
+          } catch {
+            // ignore transient poll error
+          } finally {
+            inFlightPaymentChecks.delete(payment.orderId);
+          }
+        })();
+        inFlightPaymentChecks.set(payment.orderId, task);
+        await task;
       }
     }
 
@@ -2263,13 +2470,52 @@ async function startServer() {
     const buffer = Buffer.from(match[1], 'base64');
     fs.writeFileSync(imgPath, buffer);
 
+    // Save optional behind-the-scenes (individual pose) photos
+    const rawBts = Array.isArray(req.body?.btsPhotos) ? req.body.btsPhotos : [];
+    const maxBts = 8;
+    const savedBtsUrls: string[] = [];
+    // Clear any previous BTS files for this token before writing fresh set
+    for (const existing of findBtsFiles(session.galleryToken)) {
+      try {
+        fs.unlinkSync(existing.filePath);
+      } catch {
+        // ignore
+      }
+    }
+    let savedBtsCount = 0;
+    for (const item of rawBts.slice(0, maxBts)) {
+      if (typeof item !== 'string') continue;
+      const btsMatch = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/i.exec(item);
+      if (!btsMatch) continue;
+      const rawFmt = btsMatch[1].toLowerCase();
+      const ext: 'jpg' | 'png' | 'webp' =
+        rawFmt === 'png' ? 'png' : rawFmt === 'webp' ? 'webp' : 'jpg';
+      const btsPath = resolveBtsImagePath(session.galleryToken, savedBtsCount, ext);
+      if (!btsPath) continue;
+      try {
+        const btsBuf = Buffer.from(btsMatch[2], 'base64');
+        if (btsBuf.length > 0 && btsBuf.length <= 6 * 1024 * 1024) {
+          fs.writeFileSync(btsPath, btsBuf);
+          savedBtsUrls.push(`/api/gallery/${session.galleryToken}/bts/${savedBtsCount}`);
+          savedBtsCount += 1;
+        }
+      } catch {
+        // skip individual corrupted BTS item
+      }
+    }
+
     session.hasImage = true;
+    session.btsCount = savedBtsCount;
     session.status = 'printed';
     session.updatedAt = new Date().toISOString();
     session.events.push({
       id: crypto.randomUUID(),
       type: 'print_completed',
-      payload: { sheetsCount: session.sheetsCount, bytes: buffer.length },
+      payload: {
+        sheetsCount: session.sheetsCount,
+        bytes: buffer.length,
+        btsCount: savedBtsCount,
+      },
       createdAt: session.updatedAt,
     });
 
@@ -2281,7 +2527,7 @@ async function startServer() {
 
     pushActivity(
       'print_completed',
-      `Completed ${session.format} print (${session.sheetsCount} sheet${session.sheetsCount > 1 ? 's' : ''})`,
+      `Completed ${session.format} print (${session.sheetsCount} sheet${session.sheetsCount > 1 ? 's' : ''}${savedBtsCount > 0 ? `, ${savedBtsCount} BTS` : ''})`,
       session.id
     );
     broadcastSse(adminSseClients, 'session_update', session);
@@ -2297,6 +2543,8 @@ async function startServer() {
       token: session.galleryToken,
       galleryUrl: `${baseUrl}/g/${session.galleryToken}`,
       imageUrl: `/api/gallery/${session.galleryToken}/image`,
+      btsCount: savedBtsCount,
+      btsUrls: savedBtsUrls,
       session,
       mediaRemaining: store.settings.mediaRemaining,
     });
@@ -2472,14 +2720,7 @@ async function startServer() {
       return;
     }
     const [removed] = store.sessions.splice(idx, 1);
-    const imgPath = resolveImagePath(removed.galleryToken);
-    if (imgPath && fs.existsSync(imgPath)) {
-      try {
-        fs.unlinkSync(imgPath);
-      } catch {
-        // ignore
-      }
-    }
+    deleteSessionImages(removed.galleryToken);
     saveStore();
     res.json({ ok: true });
   });
@@ -2492,6 +2733,7 @@ async function startServer() {
       return;
     }
     const expired = new Date(session.expiresAt).getTime() <= Date.now();
+    const btsFiles = !expired ? findBtsFiles(session.galleryToken) : [];
     res.json({
       token: session.galleryToken,
       ready: session.hasImage && !expired,
@@ -2502,6 +2744,8 @@ async function startServer() {
       expiresAt: session.expiresAt,
       brandName: store.settings.brandName,
       imageUrl: `/api/gallery/${session.galleryToken}/image`,
+      btsCount: btsFiles.length,
+      btsUrls: btsFiles.map((f) => `/api/gallery/${session.galleryToken}/bts/${f.index}`),
     });
   });
 
@@ -2525,6 +2769,33 @@ async function startServer() {
       );
     }
     fs.createReadStream(imgPath).pipe(res);
+  });
+
+  app.get('/api/gallery/:token/bts/:index', (req, res) => {
+    purgeExpiredImagesAndOrders();
+    const index = Number(req.params.index);
+    if (!Number.isInteger(index) || index < 0 || index >= 12) {
+      res.status(400).send('Invalid photo index');
+      return;
+    }
+    const session = store.sessions.find((s) => s.galleryToken === req.params.token);
+    if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
+      res.status(404).send('Photo not ready or expired');
+      return;
+    }
+    const found = findBtsFile(session.galleryToken, index);
+    if (!found) {
+      res.status(404).send('Behind-the-scenes photo not found');
+      return;
+    }
+    res.setHeader('Content-Type', found.mime);
+    if (req.query.download === '1') {
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="click-madi-${session.galleryToken}-bts-${index + 1}.${found.ext}"`
+      );
+    }
+    fs.createReadStream(found.filePath).pipe(res);
   });
 
   // Mobile QR landing page
@@ -2562,6 +2833,13 @@ async function startServer() {
     const downloadUrl = `${imgUrl}?download=1`;
     const formatLabel = session.format === 'newspaper' ? 'Newspaper Edition' : 'Photo Strip';
     const createdLabel = new Date(session.createdAt).toLocaleString();
+    const btsFiles = findBtsFiles(token);
+    const btsUrls = btsFiles.map((f) => ({
+      url: `/api/gallery/${encodeURIComponent(token)}/bts/${f.index}`,
+      downloadUrl: `/api/gallery/${encodeURIComponent(token)}/bts/${f.index}?download=1`,
+      filename: `click-madi-${escapeHtml(token)}-bts-${f.index + 1}.${f.ext}`,
+      label: `Pose ${f.index + 1}`,
+    }));
 
     if (!session.hasImage) {
       res.send(`<!doctype html>
@@ -2570,7 +2848,7 @@ async function startServer() {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="refresh" content="2" />
-  <title>Preparing your photo — ${brand}</title>
+  <title>Preparing your photos — ${brand}</title>
   <style>
     body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#141311; color:#f5f2eb; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; text-align:center; }
     .card { max-width:420px; background:#1e1c19; border:1px solid #2e2a24; border-radius:16px; padding:32px 24px; }
@@ -2580,33 +2858,69 @@ async function startServer() {
 </head>
 <body>
   <div class="card">
-    <h1>Preparing your photo...</h1>
-    <p>Your ${escapeHtml(formatLabel)} from ${brand} is finishing up. This page refreshes automatically.</p>
+    <h1>Preparing your photos...</h1>
+    <p>Your printed ${escapeHtml(formatLabel)} and behind-the-scenes photos from ${brand} are finishing up. This page refreshes automatically.</p>
   </div>
 </body>
 </html>`);
       return;
     }
 
+    const btsGridHtml =
+      btsUrls.length > 0
+        ? `
+    <section class="bts-section">
+      <div class="section-head">
+        <h2>Behind-the-Scenes Photos (${btsUrls.length})</h2>
+        <button id="downloadAllBtn" class="btn-mini" type="button">Download All</button>
+      </div>
+      <div class="bts-grid">
+        ${btsUrls
+          .map(
+            (item) => `
+        <div class="bts-card">
+          <img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.label)}" loading="lazy" />
+          <a class="bts-dl" href="${escapeHtml(item.downloadUrl)}" download="${item.filename}">Save ${escapeHtml(item.label)}</a>
+        </div>`
+          )
+          .join('')}
+      </div>
+    </section>`
+        : '';
+
+    const allDownloadItems = [
+      { url: downloadUrl, filename: `click-madi-${token}-print.png` },
+      ...btsUrls.map((b) => ({ url: b.downloadUrl, filename: b.filename })),
+    ];
+
     res.send(`<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Your Photo — ${brand}</title>
+  <title>Your Photos — ${brand}</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#141311; color:#f5f2eb; min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:24px 16px 40px; }
-    .wrap { width:100%; max-width:520px; display:flex; flex-direction:column; gap:16px; }
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#141311; color:#f5f2eb; min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:24px 16px 48px; }
+    .wrap { width:100%; max-width:560px; display:flex; flex-direction:column; gap:18px; }
     header { display:flex; justify-content:space-between; align-items:baseline; gap:12px; border-bottom:1px solid #2e2a24; padding-bottom:12px; }
     .brand { font-size:20px; font-weight:700; letter-spacing:-0.02em; }
     .meta { font-size:13px; color:#a89f91; text-align:right; }
+    .section-title { margin:0 0 8px; font-size:14px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:#f59e0b; }
     .frame { background:#1e1c19; border:1px solid #2e2a24; border-radius:12px; padding:12px; }
     img { width:100%; height:auto; display:block; border-radius:8px; }
     .actions { display:grid; grid-template-columns:1fr; gap:10px; }
     @media (min-width: 440px) { .actions { grid-template-columns: 1fr 1fr; } }
     .btn { display:flex; align-items:center; justify-content:center; width:100%; min-height:54px; text-align:center; background:#f59e0b; color:#141311; font-weight:700; font-size:16px; padding:14px 18px; border-radius:12px; text-decoration:none; border:0; cursor:pointer; }
     .btn-secondary { background:#26231e; color:#f5f2eb; border:1px solid #3a342b; }
+    .bts-section { margin-top:8px; border-top:1px solid #2e2a24; padding-top:18px; display:flex; flex-direction:column; gap:12px; }
+    .section-head { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    .section-head h2 { margin:0; font-size:16px; font-weight:700; color:#f5f2eb; }
+    .btn-mini { background:#26231e; color:#f59e0b; border:1px solid #4a3f28; border-radius:10px; padding:10px 14px; font-size:13px; font-weight:700; cursor:pointer; }
+    .bts-grid { display:grid; grid-template-columns: repeat(2, 1fr); gap:10px; }
+    .bts-card { background:#1e1c19; border:1px solid #2e2a24; border-radius:12px; padding:8px; display:flex; flex-direction:column; gap:8px; }
+    .bts-card img { aspect-ratio: 4 / 3; object-fit:cover; }
+    .bts-dl { display:block; text-align:center; background:#2b261f; color:#f5f2eb; text-decoration:none; font-size:13px; font-weight:600; padding:10px 8px; border-radius:8px; }
     .note { text-align:center; font-size:13px; color:#8f877a; margin:0; line-height:1.5; }
   </style>
 </head>
@@ -2616,52 +2930,82 @@ async function startServer() {
       <div class="brand">${brand}</div>
       <div class="meta">${escapeHtml(formatLabel)} · ${escapeHtml(createdLabel)}</div>
     </header>
-    <div class="frame">
-      <img src="${imgUrl}" alt="${brand} capture" />
+    <div>
+      <div class="section-title">Printed Photo</div>
+      <div class="frame">
+        <img src="${imgUrl}" alt="${brand} printed photo" />
+      </div>
     </div>
     <div class="actions">
-      <a class="btn" href="${downloadUrl}" download="click-madi-${escapeHtml(token)}.png">Download PNG</a>
+      <a class="btn" href="${downloadUrl}" download="click-madi-${escapeHtml(token)}.png">Download Printed Photo</a>
       <button id="shareBtn" class="btn btn-secondary" type="button">Share Photo</button>
     </div>
-    <p id="shareHint" class="note">Long-press the photo above to save directly to your camera roll. Link expires in ${store.settings.galleryRetentionHours} hours.</p>
+    ${btsGridHtml}
+    <p id="shareHint" class="note">Long-press any photo above to save directly to your camera roll. Link expires in ${store.settings.galleryRetentionHours} hours.</p>
   </div>
   <script>
     (function () {
       var shareBtn = document.getElementById('shareBtn');
       var shareHint = document.getElementById('shareHint');
-      if (!shareBtn) return;
-      shareBtn.addEventListener('click', function () {
-        shareBtn.disabled = true;
-        var originalText = shareBtn.textContent;
-        shareBtn.textContent = 'Preparing...';
-        fetch(${JSON.stringify(imgUrl)})
-          .then(function (r) { return r.blob(); })
-          .then(function (blob) {
-            var file = new File([blob], 'click-madi-${escapeHtml(token)}.png', { type: 'image/png' });
-            if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
-              return navigator.share({
-                files: [file],
-                title: ${JSON.stringify(`${store.settings.brandName} Photo`)}
-              });
-            }
-            if (navigator.share) {
-              return navigator.share({
-                title: ${JSON.stringify(`${store.settings.brandName} Photo`)},
-                url: window.location.href
-              });
-            }
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              return navigator.clipboard.writeText(window.location.href).then(function () {
-                if (shareHint) shareHint.textContent = 'Photo link copied to clipboard!';
-              });
-            }
-          })
-          .catch(function () {})
-          .finally(function () {
-            shareBtn.disabled = false;
-            shareBtn.textContent = originalText;
+      if (shareBtn) {
+        shareBtn.addEventListener('click', function () {
+          shareBtn.disabled = true;
+          var originalText = shareBtn.textContent;
+          shareBtn.textContent = 'Preparing...';
+          fetch(${JSON.stringify(imgUrl)})
+            .then(function (r) { return r.blob(); })
+            .then(function (blob) {
+              var file = new File([blob], 'click-madi-${escapeHtml(token)}.png', { type: 'image/png' });
+              if (navigator.canShare && navigator.canShare({ files: [file] }) && navigator.share) {
+                return navigator.share({
+                  files: [file],
+                  title: ${JSON.stringify(`${store.settings.brandName} Photo`)}
+                });
+              }
+              if (navigator.share) {
+                return navigator.share({
+                  title: ${JSON.stringify(`${store.settings.brandName} Photo`)},
+                  url: window.location.href
+                });
+              }
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                return navigator.clipboard.writeText(window.location.href).then(function () {
+                  if (shareHint) shareHint.textContent = 'Photo link copied to clipboard!';
+                });
+              }
+            })
+            .catch(function () {})
+            .finally(function () {
+              shareBtn.disabled = false;
+              shareBtn.textContent = originalText;
+            });
+        });
+      }
+
+      var downloadAllBtn = document.getElementById('downloadAllBtn');
+      if (downloadAllBtn) {
+        var files = ${JSON.stringify(allDownloadItems)};
+        downloadAllBtn.addEventListener('click', function () {
+          downloadAllBtn.disabled = true;
+          downloadAllBtn.textContent = 'Downloading...';
+          files.forEach(function (f, idx) {
+            setTimeout(function () {
+              var a = document.createElement('a');
+              a.href = f.url;
+              a.download = f.filename;
+              document.body.appendChild(a);
+              a.click();
+              document.body.removeChild(a);
+              if (idx === files.length - 1) {
+                setTimeout(function () {
+                  downloadAllBtn.disabled = false;
+                  downloadAllBtn.textContent = 'Download All';
+                }, 800);
+              }
+            }, idx * 450);
           });
-      });
+        });
+      }
     })();
   </script>
 </body>
@@ -2715,6 +3059,10 @@ function applySettingsPatch(
   };
   if (typeof next.upiVpa === 'string') {
     next.upiVpa = normalizeUpiVpa(next.upiVpa);
+  }
+  const allowedGateways = ['mock', 'upi_direct', 'razorpay'] as const;
+  if (!allowedGateways.includes(next.paymentGateway)) {
+    next.paymentGateway = store.settings.paymentGateway;
   }
 
   next.poseCount = Math.max(1, Math.min(8, Number(next.poseCount) || 3));

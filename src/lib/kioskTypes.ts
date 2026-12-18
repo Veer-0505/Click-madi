@@ -179,6 +179,7 @@ export interface KioskSession {
   retakeUsed: boolean;
   galleryToken: string;
   hasImage: boolean;
+  btsCount?: number;
   paymentId?: string;
   createdAt: string;
   updatedAt: string;

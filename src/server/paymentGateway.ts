@@ -168,18 +168,36 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
     return `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
   }
 
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs = 8000
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async postJson<T extends { id?: string; error?: { description?: string; code?: string } }>(
     url: string,
     body: Record<string, unknown>
   ): Promise<{ res: Response; data: T }> {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: this.authHeader(),
-        'Content-Type': 'application/json',
+    const res = await this.fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: this.authHeader(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
       },
-      body: JSON.stringify(body),
-    });
+      9000
+    );
     let data = {} as T;
     try {
       data = (await res.json()) as T;
@@ -323,26 +341,28 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
   async closeQrCode(orderId: string): Promise<void> {
     try {
       if (orderId.startsWith('plink_')) {
-        await fetch(
+        await this.fetchWithTimeout(
           `https://api.razorpay.com/v1/payment_links/${encodeURIComponent(orderId)}/cancel`,
           {
             method: 'POST',
             headers: {
               Authorization: this.authHeader(),
             },
-          }
+          },
+          5000
         );
         return;
       }
       if (orderId.startsWith('qr_')) {
-        await fetch(
+        await this.fetchWithTimeout(
           `https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(orderId)}/close`,
           {
             method: 'POST',
             headers: {
               Authorization: this.authHeader(),
             },
-          }
+          },
+          5000
         );
       }
     } catch {
@@ -352,13 +372,14 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
 
   async checkOrderStatus(orderId: string): Promise<GatewayPaymentCheck> {
     if (orderId.startsWith('plink_')) {
-      const res = await fetch(
+      const res = await this.fetchWithTimeout(
         `https://api.razorpay.com/v1/payment_links/${encodeURIComponent(orderId)}`,
         {
           headers: {
             Authorization: this.authHeader(),
           },
-        }
+        },
+        6000
       );
       if (!res.ok) return { paid: false };
       const data = (await res.json()) as {
@@ -368,7 +389,7 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
       };
       const captured =
         data.payments?.find((p) => p.status === 'captured') ||
-        data.payments?.find((p) => p.status && p.status !== 'failed' && (p.payment_id || p.id));
+        data.payments?.find((p) => p.status && p.status === 'authorized' && (p.payment_id || p.id));
       if (data.status === 'paid' || captured) {
         const payId = captured?.payment_id || captured?.id || `plink_paid_${orderId.slice(-8)}`;
         const amtPaise = captured?.amount ?? data.amount_paid ?? 0;
@@ -382,13 +403,14 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
     }
 
     if (orderId.startsWith('order_')) {
-      const res = await fetch(
+      const res = await this.fetchWithTimeout(
         `https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}/payments`,
         {
           headers: {
             Authorization: this.authHeader(),
           },
-        }
+        },
+        6000
       );
       if (!res.ok) return { paid: false };
       const data = (await res.json()) as {
@@ -403,13 +425,14 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
       };
     }
 
-    const res = await fetch(
+    const res = await this.fetchWithTimeout(
       `https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(orderId)}/payments`,
       {
         headers: {
           Authorization: this.authHeader(),
         },
-      }
+      },
+      6000
     );
     if (!res.ok) return { paid: false };
     const data = (await res.json()) as {
@@ -425,7 +448,7 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
   }
 
   async refundPayment(gatewayPaymentId: string, amountInr: number, note?: string) {
-    const res = await fetch(
+    const res = await this.fetchWithTimeout(
       `https://api.razorpay.com/v1/payments/${encodeURIComponent(gatewayPaymentId)}/refund`,
       {
         method: 'POST',
@@ -437,9 +460,13 @@ class RazorpayGatewayAdapter implements PaymentGatewayAdapter {
           amount: Math.round(amountInr * 100),
           notes: note ? { reason: note.slice(0, 200) } : undefined,
         }),
-      }
+      },
+      10000
     );
-    const data = (await res.json()) as { id?: string; error?: { description?: string } };
+    const data = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      error?: { description?: string };
+    };
     if (!res.ok || !data.id) {
       return { ok: false, error: data.error?.description || 'Razorpay refund failed' };
     }
