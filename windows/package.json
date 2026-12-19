@@ -1,0 +1,31 @@
+{
+  "name": "click-madi-kiosk-windows",
+  "productName": "Click Madi Kiosk",
+  "version": "1.0.0",
+  "description": "Dedicated Windows 10/11 Touch Photo Booth Kiosk app with 1-click silent printing",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis portable"
+  },
+  "build": {
+    "appId": "com.clickmadi.kiosk.windows",
+    "productName": "Click Madi Kiosk",
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

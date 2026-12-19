@@ -1,7 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, RefreshCw, Sun, SwitchCamera, Zap } from 'lucide-react';
-import type { PhotoStyle } from '../lib/kioskTypes';
+import type { PhotoFilterPreset, PhotoStyle } from '../lib/kioskTypes';
 import { playCountdownTick, playShutterSound, speakPrompt, stopSpeaking } from '../lib/sound';
+
+const CAPTURE_FILTER_OPTIONS: {
+  id: PhotoFilterPreset;
+  label: string;
+  swatchClass: string;
+  videoClass: string;
+}[] = [
+  {
+    id: 'original',
+    label: 'Natural',
+    swatchClass: 'from-amber-200 via-stone-300 to-stone-500',
+    videoClass: '',
+  },
+  {
+    id: 'bw',
+    label: 'Classic B&W',
+    swatchClass: 'from-white via-neutral-400 to-neutral-900',
+    videoClass: 'grayscale contrast-125',
+  },
+  {
+    id: 'noir',
+    label: 'High-Contrast B&W',
+    swatchClass: 'from-neutral-200 via-neutral-700 to-black',
+    videoClass: 'grayscale contrast-[1.6] brightness-95',
+  },
+  {
+    id: 'sepia',
+    label: 'Vintage Sepia',
+    swatchClass: 'from-amber-100 via-amber-700 to-stone-900',
+    videoClass: 'sepia contrast-115 brightness-95 saturate-110',
+  },
+];
 
 interface CameraCaptureProps {
   poseCount: number;
@@ -12,6 +44,8 @@ interface CameraCaptureProps {
   soundEnabled: boolean;
   voicePromptsEnabled?: boolean;
   photoStyle?: PhotoStyle;
+  selectedFilter?: PhotoFilterPreset;
+  onSelectFilter?: (filter: PhotoFilterPreset) => void;
   studioFillLight?: boolean;
   isRetake: boolean;
   snapTriggerSeq?: number;
@@ -32,26 +66,53 @@ interface VideoDeviceItem {
   label: string;
 }
 
+function isWindowsPlatform(): boolean {
+  return typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '');
+}
+
+function isLikelySecondaryVirtualOrIrCamera(label: string): boolean {
+  return /\b(ir|infrared|windows hello|virtual|obs|snap|manycam|splitcam|droidcam|epoccam|phone link|link to windows|iriun|camo|ndi|eos webcam|realsense|depth)\b/i.test(
+    label
+  );
+}
+
+function scoreCameraLabel(label: string): number {
+  const lower = (label || '').toLowerCase();
+  if (!lower) return 0;
+  if (isLikelySecondaryVirtualOrIrCamera(lower)) return -100;
+  if (
+    /\b(integrated|webcam|uvc|usb|hd|fhd|logitech|brio|c920|c922|c270|lifecam|truevision|chicony|bison|realtek|azurewave|sunplus|microsoft camera)\b/i.test(
+      lower
+    )
+  ) {
+    return 50;
+  }
+  return 10;
+}
+
 function describeCameraError(err: unknown): string {
   const name = err instanceof DOMException || err instanceof Error ? err.name : '';
   const detail = err instanceof Error && err.message && err.message !== 'Cancelled' ? err.message : '';
+  const win = isWindowsPlatform();
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return 'Camera permission was blocked. Allow camera access in your browser address bar, then tap Retry Camera.';
+    return win
+      ? 'Camera permission is blocked. Open Windows Settings → Privacy & security → Camera and turn ON "Camera access" and "Let desktop apps access your camera", then tap Retry Camera.'
+      : 'Camera permission was blocked. Allow camera access in your browser settings, then tap Retry Camera.';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return 'No camera was detected on this device. Connect a camera or tap Use Test Camera Instead.';
+    return 'No camera was detected on this device. Connect a USB webcam or tap Use Test Camera Instead.';
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return 'Camera is currently busy in another tab or app. Close the other camera app and tap Retry Camera.';
+    return 'Camera is currently busy in another app or tab (Windows Camera, Zoom, Teams, or another browser window). Close the other app, or pick a different camera below and tap Retry Camera.';
   }
   if (name === 'OverconstrainedError') {
-    return 'Selected camera could not start with the requested resolution. Tap Switch Camera or Retry Camera.';
+    return 'Selected camera could not start with the requested resolution. Pick another camera below or tap Retry Camera.';
   }
   if (name === 'SecurityError') {
     return 'Camera access is blocked by browser security settings (requires HTTPS or localhost).';
   }
   const suffix = name || detail ? ` (${[name, detail].filter(Boolean).join(': ')})` : '';
-  return `Could not start the camera${suffix}. Check browser camera permissions or tap Retry Camera.`;
+  return `Could not start the camera${suffix}. ${win ? 'Check Windows Camera Privacy settings or pick another camera below.' : 'Check camera permissions or tap Retry Camera.'}`;
 }
 
 export function CameraCapture({
@@ -63,6 +124,8 @@ export function CameraCapture({
   soundEnabled,
   voicePromptsEnabled = true,
   photoStyle = 'colour',
+  selectedFilter,
+  onSelectFilter,
   studioFillLight = false,
   isRetake,
   snapTriggerSeq = 0,
@@ -78,6 +141,7 @@ export function CameraCapture({
   const rafRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const attemptIdRef = useRef(0);
+  const activeDeviceIdRef = useRef<string>('');
   const onCompleteRef = useRef(onComplete);
   const onLiveFrameRef = useRef(onLiveFrame);
   const onVideoSourceChangeRef = useRef(onVideoSourceChange);
@@ -102,7 +166,13 @@ export function CameraCapture({
 
   const [activeFacing, setActiveFacing] = useState<'user' | 'environment'>(cameraFacing);
   const [devices, setDevices] = useState<VideoDeviceItem[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('clickmadi_camera_device_id') || '';
+    } catch {
+      return '';
+    }
+  });
   const [localSimMode, setLocalSimMode] = useState<boolean>(simulatedCamera);
 
   const [initializing, setInitializing] = useState(true);
@@ -114,6 +184,16 @@ export function CameraCapture({
   const [flashActive, setFlashActive] = useState(false);
   const [started, setStarted] = useState(false);
   const [fillLightOn, setFillLightOn] = useState(studioFillLight);
+  const defaultCaptureFilter: PhotoFilterPreset =
+    selectedFilter ||
+    (photoStyle === 'sepia' ? 'sepia' : photoStyle === 'bw' ? 'bw' : 'original');
+  const [activeFilter, setActiveFilter] = useState<PhotoFilterPreset>(defaultCaptureFilter);
+
+  useEffect(() => {
+    if (selectedFilter) {
+      setActiveFilter(selectedFilter);
+    }
+  }, [selectedFilter]);
 
   useEffect(() => {
     setActiveFacing(cameraFacing);
@@ -151,8 +231,8 @@ export function CameraCapture({
     }
   }, []);
 
-  const refreshDevices = useCallback(async () => {
-    if (!navigator.mediaDevices?.enumerateDevices) return;
+  const refreshDevices = useCallback(async (): Promise<VideoDeviceItem[]> => {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
     try {
       const list = await navigator.mediaDevices.enumerateDevices();
       const cams = list
@@ -164,28 +244,68 @@ export function CameraCapture({
       if (mountedRef.current) {
         setDevices(cams);
       }
+      return cams;
     } catch {
-      // ignore enumeration errors
+      return [];
     }
   }, []);
 
   const acquireStreamWithFallbacks = useCallback(
-    async (attemptId: number): Promise<MediaStream> => {
+    async (
+      attemptId: number,
+      knownDevices: VideoDeviceItem[],
+      explicitOverrideId?: string
+    ): Promise<MediaStream> => {
       const candidates: MediaTrackConstraints[] = [];
-      if (selectedDeviceId) {
+      const targetId = explicitOverrideId || selectedDeviceId;
+      const activeIdValid =
+        targetId &&
+        (knownDevices.length === 0 || knownDevices.some((d) => d.deviceId === targetId));
+
+      if (activeIdValid) {
         candidates.push({
-          deviceId: { exact: selectedDeviceId },
+          deviceId: { exact: targetId },
           width: { ideal: 1280 },
           height: { ideal: 960 },
         });
-        candidates.push({ deviceId: { exact: selectedDeviceId } });
+        candidates.push({
+          deviceId: { exact: targetId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        });
+        candidates.push({ deviceId: { exact: targetId } });
+      } else if (knownDevices.length > 1) {
+        const sorted = [...knownDevices]
+          .filter((d) => Boolean(d.deviceId))
+          .sort((a, b) => scoreCameraLabel(b.label) - scoreCameraLabel(a.label));
+        const preferred = sorted[0];
+        if (preferred?.deviceId && scoreCameraLabel(preferred.label) > -50) {
+          candidates.push({
+            deviceId: { ideal: preferred.deviceId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          });
+          candidates.push({ deviceId: { ideal: preferred.deviceId } });
+        }
       }
-      candidates.push({
-        facingMode: { ideal: activeFacing },
-        width: { ideal: 1280 },
-        height: { ideal: 960 },
-      });
-      candidates.push({ facingMode: activeFacing });
+
+      if (isWindowsPlatform()) {
+        candidates.push({
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        });
+      } else {
+        candidates.push({
+          facingMode: { ideal: activeFacing },
+          width: { ideal: 1280 },
+          height: { ideal: 960 },
+        });
+        candidates.push({
+          facingMode: { ideal: activeFacing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        });
+      }
 
       let lastErr: unknown = null;
       for (const videoConstraint of candidates) {
@@ -217,13 +337,17 @@ export function CameraCapture({
         }
       }
 
-      // Final bare fallback
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      if (!mountedRef.current || attemptIdRef.current !== attemptId) {
-        stream.getTracks().forEach((t) => t.stop());
-        throw new Error('Cancelled');
+      // Final bare fallback (essential for Windows USB webcams that reject constraints)
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        if (!mountedRef.current || attemptIdRef.current !== attemptId) {
+          stream.getTracks().forEach((t) => t.stop());
+          throw new Error('Cancelled');
+        }
+        return stream;
+      } catch (fallbackErr) {
+        throw fallbackErr || lastErr;
       }
-      return stream;
     },
     [activeFacing, selectedDeviceId]
   );
@@ -260,13 +384,52 @@ export function CameraCapture({
       await new Promise((r) => setTimeout(r, 260));
       if (!mountedRef.current || attemptIdRef.current !== attemptId) return;
 
+      const knownDevices = await refreshDevices();
+      if (!mountedRef.current || attemptIdRef.current !== attemptId) return;
+
       let lastErr: unknown = null;
       for (let retry = 0; retry < 5; retry++) {
         try {
-          const stream = await acquireStreamWithFallbacks(attemptId);
+          let stream = await acquireStreamWithFallbacks(attemptId, knownDevices);
+
+          // Once permission is granted, enumerate devices to see real labels & auto-escape virtual/IR cameras on Windows
+          const unlockedDevices = await refreshDevices();
+          if (!mountedRef.current || attemptIdRef.current !== attemptId) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+
+          const initialTrack = stream.getVideoTracks()[0];
+          const initialTrackId = initialTrack?.getSettings?.()?.deviceId || '';
+          const initialTrackLabel = initialTrack?.label || '';
+
+          if (!selectedDeviceId && unlockedDevices.length > 1) {
+            const bestPhysical = [...unlockedDevices]
+              .filter((d) => Boolean(d.deviceId))
+              .sort((a, b) => scoreCameraLabel(b.label) - scoreCameraLabel(a.label))[0];
+
+            if (
+              bestPhysical?.deviceId &&
+              bestPhysical.deviceId !== initialTrackId &&
+              scoreCameraLabel(bestPhysical.label) > scoreCameraLabel(initialTrackLabel)
+            ) {
+              stream.getTracks().forEach((t) => t.stop());
+              await new Promise((r) => setTimeout(r, 180));
+              if (!mountedRef.current || attemptIdRef.current !== attemptId) return;
+              stream = await acquireStreamWithFallbacks(
+                attemptId,
+                unlockedDevices,
+                bestPhysical.deviceId
+              );
+            }
+          }
+
           streamRef.current = stream;
+          const liveTrack = stream.getVideoTracks()[0];
+          activeDeviceIdRef.current = liveTrack?.getSettings?.()?.deviceId || '';
 
           const video = videoRef.current;
+          let gotVideoFrames = true;
           if (video) {
             video.muted = true;
             video.autoplay = true;
@@ -276,29 +439,35 @@ export function CameraCapture({
             video.srcObject = stream;
             void video.play().catch(() => {});
 
-            await new Promise<void>((resolve) => {
+            gotVideoFrames = await new Promise<boolean>((resolve) => {
               let settled = false;
-              const done = () => {
+              const done = (ok: boolean) => {
                 if (settled) return;
                 settled = true;
                 video.removeEventListener('loadedmetadata', onMeta);
                 video.removeEventListener('loadeddata', onMeta);
+                video.removeEventListener('playing', onMeta);
                 clearInterval(dimPoller);
                 clearTimeout(timeout);
-                resolve();
+                resolve(ok);
               };
               const onMeta = () => {
-                if (video.videoWidth > 0) done();
+                if (video.videoWidth > 0 && video.videoHeight > 0) done(true);
               };
               const dimPoller = setInterval(() => {
-                if (video.videoWidth > 0 && video.readyState >= 1) done();
+                if (video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2) {
+                  done(true);
+                }
               }, 80);
-              const timeout = setTimeout(done, 4500);
-              if (video.readyState >= 1 && video.videoWidth > 0) {
-                done();
+              const timeout = setTimeout(() => {
+                done(video.videoWidth > 0 && video.videoHeight > 0);
+              }, 5000);
+              if (video.readyState >= 2 && video.videoWidth > 0) {
+                done(true);
               } else {
                 video.addEventListener('loadedmetadata', onMeta);
                 video.addEventListener('loadeddata', onMeta);
+                video.addEventListener('playing', onMeta);
               }
             });
             await video.play().catch(() => {});
@@ -309,7 +478,15 @@ export function CameraCapture({
             return;
           }
 
-          void refreshDevices();
+          if (!gotVideoFrames) {
+            stream.getTracks().forEach((t) => t.stop());
+            streamRef.current = null;
+            if (video) video.srcObject = null;
+            const err = new Error('Camera opened without video frames');
+            err.name = 'NotReadableError';
+            throw err;
+          }
+
           setInitializing(false);
           setCameraReady(true);
           return;
@@ -318,12 +495,19 @@ export function CameraCapture({
           lastErr = err;
           console.warn('[CameraCapture] init attempt failed:', err);
           const errName = err instanceof DOMException || err instanceof Error ? err.name : '';
+          if (errName === 'OverconstrainedError' || errName === 'NotFoundError') {
+            try {
+              localStorage.removeItem('clickmadi_camera_device_id');
+            } catch {
+              // ignore
+            }
+          }
           if (
             errName === 'NotReadableError' ||
             errName === 'TrackStartError' ||
             errName === 'AbortError'
           ) {
-            await new Promise((r) => setTimeout(r, 550));
+            await new Promise((r) => setTimeout(r, 600));
             continue;
           }
           break;
@@ -331,12 +515,13 @@ export function CameraCapture({
       }
 
       if (!mountedRef.current || attemptIdRef.current !== attemptId) return;
+      void refreshDevices();
       setInitializing(false);
       setCameraReady(false);
       setCameraError(describeCameraError(lastErr));
       onLiveFrameRef.current?.('', 'error');
     },
-    [acquireStreamWithFallbacks, localSimMode, refreshDevices, stopMedia]
+    [acquireStreamWithFallbacks, localSimMode, refreshDevices, selectedDeviceId, stopMedia]
   );
 
   useEffect(() => {
@@ -620,25 +805,46 @@ export function CameraCapture({
     }
   };
 
+  const handleSelectDeviceId = (deviceId: string) => {
+    setLocalSimMode(false);
+    setSelectedDeviceId(deviceId);
+    try {
+      if (deviceId) {
+        localStorage.setItem('clickmadi_camera_device_id', deviceId);
+      } else {
+        localStorage.removeItem('clickmadi_camera_device_id');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const handleSwitchCamera = () => {
     setLocalSimMode(false);
     if (devices.length > 1) {
-      const currentIdx = devices.findIndex((d) => d.deviceId === selectedDeviceId);
+      const currentActive = selectedDeviceId || activeDeviceIdRef.current;
+      const currentIdx = devices.findIndex((d) => d.deviceId === currentActive);
       const nextDevice = devices[(currentIdx + 1) % devices.length];
-      setSelectedDeviceId(nextDevice.deviceId);
+      handleSelectDeviceId(nextDevice.deviceId);
     } else {
-      setSelectedDeviceId('');
+      handleSelectDeviceId('');
       setActiveFacing((f) => (f === 'user' ? 'environment' : 'user'));
     }
   };
 
   const showMirror = !localSimMode && mirrorPreview && activeFacing === 'user';
-  const styleFilterClass =
-    photoStyle === 'bw'
-      ? 'grayscale contrast-125'
-      : photoStyle === 'sepia'
-        ? 'sepia contrast-110 brightness-95'
-        : '';
+  const activeFilterOption =
+    CAPTURE_FILTER_OPTIONS.find((opt) => opt.id === activeFilter) ||
+    CAPTURE_FILTER_OPTIONS.find((opt) =>
+      photoStyle === 'sepia' ? opt.id === 'sepia' : photoStyle === 'bw' ? opt.id === 'bw' : opt.id === 'original'
+    ) ||
+    CAPTURE_FILTER_OPTIONS[0];
+  const styleFilterClass = activeFilterOption.videoClass;
+
+  const handleChooseFilter = (filter: PhotoFilterPreset) => {
+    setActiveFilter(filter);
+    onSelectFilter?.(filter);
+  };
 
   return (
     <div className="flex flex-col h-full min-h-0 w-full bg-[#141311] text-[#F5F2EB] p-4 sm:p-6 gap-4">
@@ -714,6 +920,34 @@ export function CameraCapture({
         </div>
       </div>
 
+      {/* Live Filter Selector (applies instantly to viewfinder & carries into Preview) */}
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <span className="text-xs font-semibold uppercase tracking-wider text-[#A89F91] mr-1">
+          Live Filter
+        </span>
+        {CAPTURE_FILTER_OPTIONS.map((opt) => {
+          const isSelected = activeFilterOption.id === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => handleChooseFilter(opt.id)}
+              className={`min-h-[42px] px-3.5 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                isSelected
+                  ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+                  : 'border-[#2E2A24] bg-[#1C1A17] hover:bg-[#26231E] text-[#C8C0B2]'
+              }`}
+            >
+              <span
+                className={`w-4 h-4 rounded-full bg-gradient-to-br ${opt.swatchClass} border border-white/25 shrink-0`}
+                aria-hidden="true"
+              />
+              <span>{opt.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Main Live Viewfinder */}
       <div
         className={`relative flex-1 min-h-[240px] rounded-2xl overflow-hidden bg-[#0B0A09] flex items-center justify-center transition-all ${
@@ -765,6 +999,25 @@ export function CameraCapture({
                 <div className="text-xl font-bold text-amber-300">Camera Attention Needed</div>
                 <p className="text-base text-[#C8C0B2] leading-relaxed">{cameraError}</p>
               </div>
+              {devices.length > 0 && (
+                <label className="block text-left space-y-1.5">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-[#A89F91]">
+                    Select Webcam / Camera Device
+                  </span>
+                  <select
+                    value={selectedDeviceId}
+                    onChange={(e) => handleSelectDeviceId(e.target.value)}
+                    className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#363129] text-sm text-[#F5F2EB]"
+                  >
+                    <option value="">Automatic Default Camera</option>
+                    {devices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
                   type="button"

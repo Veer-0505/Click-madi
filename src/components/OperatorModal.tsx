@@ -6,6 +6,7 @@ import {
   Delete,
   Download,
   ExternalLink,
+  Lock,
   Maximize2,
   Minimize2,
   Power,
@@ -16,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type { KioskSession, KioskSettings, PublicKioskConfig, StripTheme } from '../lib/kioskTypes';
+import { saveCloudBoothSettings } from '../lib/cloudSettings';
 
 interface OperatorModalProps {
   config: PublicKioskConfig;
@@ -23,7 +25,7 @@ interface OperatorModalProps {
   wakeLockActive: boolean;
   onToggleFullscreen: () => void;
   onToggleWakeLock: () => void;
-  onPrintImage: (url: string) => void;
+  onPrintImage?: (imageSrc: string) => void;
   onOpenRemoteAdmin?: () => void;
   onEnterKiosk?: () => void;
   onLockBooth?: () => void;
@@ -223,6 +225,7 @@ export function OperatorModal({
       if (res.ok) {
         const updated = (await res.json()) as PublicKioskConfig;
         onConfigUpdated(updated);
+        void saveCloudBoothSettings(updated, payload);
         setDraft({ ...updated });
         setPriceInputs({
           strip_6: String(updated.prices.strip_6),
@@ -234,7 +237,7 @@ export function OperatorModal({
           setVerifiedPin(newPin.trim());
           setNewPin('');
         }
-        setSaveMessage({ ok: true, text: 'Settings saved and pushed live to kiosk' });
+        setSaveMessage({ ok: true, text: 'Settings saved and pushed live to real-time database' });
       } else {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         setSaveMessage({ ok: false, text: errData.error || 'Failed to save settings' });
@@ -243,27 +246,6 @@ export function OperatorModal({
       setSaveMessage({ ok: false, text: 'Network error while saving settings' });
     } finally {
       setSavingSettings(false);
-    }
-  };
-
-  const handleResetMedia = async () => {
-    try {
-      const res = await fetch('/api/admin/reset-media', {
-        method: 'POST',
-        headers: { 'x-operator-pin': verifiedPin },
-      });
-      if (res.ok) {
-        const updated = (await res.json()) as PublicKioskConfig;
-        onConfigUpdated(updated);
-        setDraft((prev) => ({
-          ...prev,
-          mediaRemaining: updated.mediaRemaining,
-          mediaCapacity: updated.mediaCapacity,
-        }));
-        fetchSessions();
-      }
-    } catch {
-      // ignore
     }
   };
 
@@ -282,10 +264,6 @@ export function OperatorModal({
     } catch {
       // ignore
     }
-  };
-
-  const handlePrintFromHistory = (token: string) => {
-    onPrintImage(`/api/gallery/${token}/image`);
   };
 
   return (
@@ -382,7 +360,7 @@ export function OperatorModal({
                 [
                   { id: 'gallery', label: 'Session Gallery' },
                   { id: 'settings', label: 'Booth Settings' },
-                  { id: 'tablet', label: 'Tablet & Supplies' },
+                  { id: 'tablet', label: 'Tablet & Kiosk' },
                 ] as const
               ).map((item) => (
                 <button
@@ -405,26 +383,20 @@ export function OperatorModal({
               {tab === 'gallery' && (
                 <div className="space-y-6">
                   {sessionsData && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-4">
                       <div className="p-4 rounded-2xl bg-[#221F1A] border border-[#302B24]">
-                        <div className="text-sm text-[#A89F91]">Today's Prints</div>
+                        <div className="text-sm text-[#A89F91]">Today&apos;s Sessions</div>
                         <div className="font-mono text-3xl font-bold tabular-nums mt-1">
                           {sessionsData.summary.todayCount}
                         </div>
                       </div>
                       <div className="p-4 rounded-2xl bg-[#221F1A] border border-[#302B24]">
-                        <div className="text-sm text-[#A89F91]">Total Sheets</div>
+                        <div className="text-sm text-[#A89F91]">Saved Galleries</div>
                         <div className="font-mono text-3xl font-bold tabular-nums mt-1">
-                          {sessionsData.summary.totalSheetsPrinted}
+                          {sessionsData.sessions.filter((item) => item.hasImage).length}
                         </div>
                       </div>
-                      <div className="p-4 rounded-2xl bg-[#221F1A] border border-[#302B24]">
-                        <div className="text-sm text-[#A89F91]">Media Remaining</div>
-                        <div className="font-mono text-3xl font-bold tabular-nums mt-1">
-                          {sessionsData.summary.mediaRemaining}
-                        </div>
-                      </div>
-                      <div className="p-4 rounded-2xl bg-[#221F1A] border border-[#302B24]">
+                      <div className="p-4 rounded-2xl bg-[#221F1A] border border-[#302B24] col-span-2 sm:col-span-1">
                         <div className="text-sm text-[#A89F91]">Total Sessions</div>
                         <div className="font-mono text-3xl font-bold tabular-nums mt-1">
                           {sessionsData.summary.totalSessions}
@@ -475,14 +447,25 @@ export function OperatorModal({
                                 {s.format} · {s.style}
                               </div>
                               <div className="text-xs text-[#A89F91] mt-0.5 tabular-nums">
-                                {new Date(s.createdAt).toLocaleString()} · {s.sheetsCount}{' '}
-                                {s.sheetsCount === 1 ? 'sheet' : 'sheets'}
+                                {new Date(s.createdAt).toLocaleString()}
                               </div>
                             </div>
 
                             <div className="flex items-center gap-2 pt-2 border-t border-[#2E2A24]">
                               {s.hasImage ? (
                                 <>
+                                  {onPrintImage && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onPrintImage(`/api/gallery/${s.galleryToken}/image`)
+                                      }
+                                      className="flex-1 py-2 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center justify-center gap-1.5"
+                                    >
+                                      <Printer className="w-3.5 h-3.5" />
+                                      <span>Print</span>
+                                    </button>
+                                  )}
                                   <a
                                     href={`/api/gallery/${s.galleryToken}/image?download=1`}
                                     download={`click-madi-${s.galleryToken}.png`}
@@ -491,14 +474,6 @@ export function OperatorModal({
                                     <Download className="w-3.5 h-3.5" />
                                     <span>Save</span>
                                   </a>
-                                  <button
-                                    type="button"
-                                    onClick={() => handlePrintFromHistory(s.galleryToken)}
-                                    className="py-2 px-3 rounded-xl bg-[#2E2A23] hover:bg-[#3A352C] text-xs font-semibold flex items-center justify-center gap-1.5"
-                                    title="Print"
-                                  >
-                                    <Printer className="w-3.5 h-3.5" />
-                                  </button>
                                   <a
                                     href={`/g/${s.galleryToken}`}
                                     target="_blank"
@@ -609,7 +584,7 @@ export function OperatorModal({
                       />
                     </label>
                     <label className="block space-y-1.5">
-                      <span className="text-sm text-[#B8B1A3]">Photo Strip Paper Theme</span>
+                      <span className="text-sm text-[#B8B1A3]">Photo Strip Frame Theme</span>
                       <select
                         value={draft.stripTheme || 'cream'}
                         onChange={(e) =>
@@ -684,7 +659,7 @@ export function OperatorModal({
                     </label>
                   </div>
 
-                  {/* Camera & Printer Switches */}
+                  {/* Camera & Booth Switches */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <label className="flex items-center justify-between p-4 rounded-2xl bg-[#221F1A] border border-[#302B24] cursor-pointer">
                       <span>Mirror Front Camera</span>
@@ -693,18 +668,6 @@ export function OperatorModal({
                         checked={Boolean(draft.mirrorPreview)}
                         onChange={(e) =>
                           setDraft((d) => ({ ...d, mirrorPreview: e.target.checked }))
-                        }
-                        className="w-5 h-5 accent-amber-400"
-                      />
-                    </label>
-
-                    <label className="flex items-center justify-between p-4 rounded-2xl bg-[#221F1A] border border-[#302B24] cursor-pointer">
-                      <span>Trigger System Print Dialog</span>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(draft.autoPrintDialog)}
-                        onChange={(e) =>
-                          setDraft((d) => ({ ...d, autoPrintDialog: e.target.checked }))
                         }
                         className="w-5 h-5 accent-amber-400"
                       />
@@ -746,38 +709,20 @@ export function OperatorModal({
                       />
                     </label>
 
-                    <label className="block space-y-1.5">
-                      <span className="text-sm text-[#B8B1A3]">Printer Profile</span>
-                      <select
-                        value={draft.printerProfile || 'canon_selphy_cp1500'}
-                        onChange={(e) =>
-                          setDraft((d) => ({
-                            ...d,
-                            printerProfile:
-                              e.target.value === 'system_default'
-                                ? 'system_default'
-                                : 'canon_selphy_cp1500',
-                          }))
-                        }
-                        className="w-full h-12 px-4 rounded-xl bg-[#141311] border border-[#322E27] text-[#F5F2EB]"
-                      >
-                        <option value="canon_selphy_cp1500">Canon SELPHY CP1500 (4×6 Postcard)</option>
-                        <option value="system_default">System Default Printer</option>
-                      </select>
-                    </label>
-
-                    <label className="block space-y-1.5">
-                      <span className="text-sm text-[#B8B1A3]">
-                        SELPHY CP1500 LAN IP (Optional)
-                      </span>
+                    <label className="flex items-center justify-between p-4 rounded-2xl bg-[#221F1A] border border-[#302B24] cursor-pointer sm:col-span-2">
+                      <div>
+                        <div className="font-medium">Direct Windows / System Print</div>
+                        <div className="text-xs text-[#9D9587]">
+                          Sends photos straight to your connected Windows default printer on Save &amp; Print.
+                        </div>
+                      </div>
                       <input
-                        type="text"
-                        placeholder="Blank = AirPrint / USB print dialog"
-                        value={draft.selphyPrinterIp || ''}
+                        type="checkbox"
+                        checked={draft.autoPrintDialog !== false}
                         onChange={(e) =>
-                          setDraft((d) => ({ ...d, selphyPrinterIp: e.target.value }))
+                          setDraft((d) => ({ ...d, autoPrintDialog: e.target.checked }))
                         }
-                        className="w-full h-12 px-4 rounded-xl bg-[#141311] border border-[#322E27] text-[#F5F2EB] font-mono text-sm"
+                        className="w-5 h-5 accent-amber-400 shrink-0"
                       />
                     </label>
 
@@ -805,65 +750,28 @@ export function OperatorModal({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <label className="block space-y-1.5">
-                        <span className="text-xs text-[#A89F91]">Payment Gateway</span>
-                        <select
-                          value={draft.paymentGateway || 'mock'}
-                          onChange={async (e) => {
-                            const nextGw = e.target.value as KioskSettings['paymentGateway'];
-                            setDraft((d) => ({ ...d, paymentGateway: nextGw }));
-                            try {
-                              const patch: Partial<KioskSettings> = { paymentGateway: nextGw };
-                              if (nextGw === 'upi_direct' && draft.upiVpa?.trim()) {
-                                patch.upiVpa = draft.upiVpa.trim();
-                              }
-                              const res = await fetch('/api/admin/config', {
-                                method: 'PUT',
-                                headers: {
-                                  'Content-Type': 'application/json',
-                                  'x-operator-pin': verifiedPin,
-                                },
-                                body: JSON.stringify({ settings: patch }),
-                              });
-                              if (res.ok) {
-                                const updated = (await res.json()) as PublicKioskConfig;
-                                onConfigUpdated(updated);
-                                setDraft((d) => ({ ...d, paymentGateway: updated.paymentGateway }));
-                                setSaveMessage({
-                                  ok: true,
-                                  text: `Payment gateway locked to ${
-                                    nextGw === 'mock'
-                                      ? 'Sandbox Test Mode'
-                                      : nextGw === 'razorpay'
-                                        ? 'Razorpay UPI QR'
-                                        : 'Direct Merchant UPI VPA'
-                                  } until you change it.`,
-                                });
-                              } else {
-                                const err = (await res.json().catch(() => ({}))) as { error?: string };
-                                setDraft((d) => ({ ...d, paymentGateway: config.paymentGateway }));
-                                setSaveMessage({
-                                  ok: false,
-                                  text: err.error || 'Could not switch payment gateway',
-                                });
-                              }
-                            } catch {
-                              setSaveMessage({
-                                ok: false,
-                                text: 'Network error while saving payment gateway',
-                              });
-                            }
-                          }}
-                          className="w-full h-11 px-3 rounded-xl bg-[#141311] border border-[#322E27]"
-                        >
-                          <option value="mock">Sandbox Test Mode (Instant QR)</option>
-                          <option value="upi_direct">Direct Merchant UPI VPA</option>
-                          <option value="razorpay">
-                            Razorpay UPI QR {config.razorpayConfigured ? '(Configured)' : '(Keys Missing)'}
-                          </option>
-                        </select>
-                      </label>
-                      {draft.paymentGateway === 'upi_direct' && (
+                      <div className="block space-y-1.5">
+                        <span className="text-xs text-[#A89F91] flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Payment Gateway (Locked)</span>
+                        </span>
+                        <div className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#141311] border border-[#322E27] flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[#F5F2EB]">
+                            {config.paymentGateway === 'razorpay'
+                              ? `Razorpay UPI QR ${config.razorpayConfigured ? '(Configured)' : '(Keys Missing)'}`
+                              : config.paymentGateway === 'upi_direct'
+                                ? 'Direct Merchant UPI VPA'
+                                : 'Sandbox Test Mode (Instant QR)'}
+                          </span>
+                          <span className="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 shrink-0">
+                            Active
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#9D9587]">
+                          Stays locked until you sign in to the Admin Portal to change it.
+                        </p>
+                      </div>
+                      {config.paymentGateway === 'upi_direct' && (
                         <label className="block space-y-1.5">
                           <span className="text-xs text-[#A89F91]">Merchant UPI VPA</span>
                           <input
@@ -977,23 +885,6 @@ export function OperatorModal({
 
               {tab === 'tablet' && (
                 <div className="space-y-6">
-                  {/* Media Roll Counter */}
-                  <div className="p-6 rounded-2xl bg-[#221F1A] border border-[#302B24] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <div className="text-lg font-semibold">Print Media Supply</div>
-                      <div className="text-3xl font-mono font-bold tabular-nums mt-1">
-                        {config.mediaRemaining} / {config.mediaCapacity} sheets left
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleResetMedia}
-                      className="min-h-[54px] px-6 rounded-2xl bg-amber-400 hover:bg-amber-300 text-[#141311] font-bold"
-                    >
-                      Reset Media Roll
-                    </button>
-                  </div>
-
                   {/* Wall-Mounted Tablet & Admin Kiosk Lock Controls */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     {config.kioskLocked ? (

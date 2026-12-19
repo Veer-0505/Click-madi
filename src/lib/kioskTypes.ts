@@ -24,6 +24,36 @@ export type SessionStatus =
   | 'cancelled';
 
 export type PrintFormat = 'strips' | 'newspaper';
+export type PrintLayoutId =
+  | 'classic_strips'
+  | 'grid_2x2'
+  | 'hero_plus_strip'
+  | 'polaroid_collage'
+  | 'film_contact'
+  | 'single_feature'
+  | 'newspaper_4x6';
+
+export function isPortraitLayout(_layout?: PrintLayoutId | null): boolean {
+  return true;
+}
+
+export interface PrintLayoutMeta {
+  id: PrintLayoutId;
+  label: string;
+  sizeTag: '6×4' | '4×6';
+  subtitle: string;
+}
+
+export const PRINT_LAYOUT_OPTIONS: PrintLayoutMeta[] = [
+  { id: 'classic_strips', label: 'Dual Strips', sizeTag: '4×6', subtitle: 'Two tall 2×6 strips' },
+  { id: 'grid_2x2', label: '2×2 Grid', sizeTag: '4×6', subtitle: '4-frame collage' },
+  { id: 'hero_plus_strip', label: 'Hero + Mini', sizeTag: '4×6', subtitle: 'Feature + 2 poses' },
+  { id: 'polaroid_collage', label: 'Polaroid Trio', sizeTag: '4×6', subtitle: '3 instant frames' },
+  { id: 'film_contact', label: 'Cinema Strip', sizeTag: '4×6', subtitle: '35mm vertical film' },
+  { id: 'single_feature', label: 'Full Portrait', sizeTag: '4×6', subtitle: 'Gallery postcard' },
+  { id: 'newspaper_4x6', label: 'Newspaper', sizeTag: '4×6', subtitle: 'Front page edition' },
+];
+
 export type StripQuantity = 6 | 12 | 18;
 export type PhotoStyle = 'colour' | 'bw' | 'sepia';
 export type PhotoFilterPreset =
@@ -44,6 +74,8 @@ export interface StickerItem {
   scale?: number;
 }
 
+export type PrintBorderStyle = 'classic' | 'double' | 'bold' | 'none';
+
 export interface PhotoEditAdjustments {
   filter: PhotoFilterPreset;
   brightness: number;
@@ -53,6 +85,9 @@ export interface PhotoEditAdjustments {
   zoom: number;
   caption?: string;
   stickers?: StickerItem[];
+  layout?: PrintLayoutId;
+  stripTheme?: StripTheme;
+  borderStyle?: PrintBorderStyle;
 }
 
 export const DEFAULT_PHOTO_EDITS: PhotoEditAdjustments = {
@@ -64,9 +99,11 @@ export const DEFAULT_PHOTO_EDITS: PhotoEditAdjustments = {
   zoom: 1,
   caption: '',
   stickers: [],
+  borderStyle: 'double',
 };
 
 export type PrinterProfile = 'canon_selphy_cp1500' | 'system_default';
+export type PrintPaperSize = '4x6' | 'a4';
 export type StripTheme = 'cream' | 'obsidian' | 'blush' | 'sage' | 'gold' | 'rose';
 export type NewspaperSize = '5x7' | '6x8';
 export type PaymentGatewayMode = 'mock' | 'upi_direct' | 'razorpay';
@@ -202,7 +239,7 @@ export const DEFAULT_KIOSK_SETTINGS: KioskSettings = {
   soundEnabled: true,
   voicePromptsEnabled: true,
   autoPrintDialog: true,
-  printerProfile: 'canon_selphy_cp1500',
+  printerProfile: 'system_default',
   selphyPrinterIp: '',
   lowPaperThreshold: 20,
   studioFillLight: false,
@@ -345,3 +382,23 @@ export function getSessionPriceAndSheets(
     sheetsCount,
   };
 }
+
+export function dataUrlToImageFile(dataUrl: string, filename: string): File | null {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = /^data:([^;,]+)?(?:;base64)?,(.*)$/i.exec(dataUrl);
+  if (!match) return null;
+  const mime = match[1] || 'image/png';
+  const base64 = match[2];
+  try {
+    const bin = atob(base64);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new File([bytes], filename, { type: mime });
+  } catch {
+    return null;
+  }
+}
+

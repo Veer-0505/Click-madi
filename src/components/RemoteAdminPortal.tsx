@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  AlertTriangle,
   ArrowLeft,
   Banknote,
   BarChart3,
@@ -10,6 +9,8 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Copy,
   CreditCard,
   Download,
@@ -18,6 +19,7 @@ import {
   EyeOff,
   FileSpreadsheet,
   FlipHorizontal,
+  Lock,
   LogOut,
   Maximize2,
   Megaphone,
@@ -26,7 +28,6 @@ import {
   Pencil,
   PlayCircle,
   Power,
-  Printer,
   RefreshCw,
   RotateCcw,
   Send,
@@ -57,7 +58,6 @@ import type {
   PaymentRecord,
   PhotoStyle,
   PrintFormat,
-  PrintJobRecord,
   PublicKioskConfig,
   RemoteCommandType,
   StripQuantity,
@@ -71,6 +71,27 @@ import {
   type VideoQualityPreset,
 } from '../lib/liveVideoClient';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  getQuotaHelpUrl,
+  googleProvider,
+  isQuotaExceededError,
+} from '../lib/firebase';
+import {
+  cloudSettingsToPatch,
+  ensureCloudBoothInitialized,
+  hasCloudConfigDrift,
+  loadCloudBoothSettings,
+  saveCloudBoothSettings,
+  type CloudBoothSettings,
+} from '../lib/cloudSettings';
 
 interface ActivityItem {
   id: string;
@@ -87,7 +108,6 @@ interface AdminOverview {
   payments: PaymentRecord[];
   activity: ActivityItem[];
   coupons?: CouponCode[];
-  printJobs?: PrintJobRecord[];
   booths?: BoothDevice[];
   analytics?: AnalyticsReport;
   summary: {
@@ -107,11 +127,11 @@ type AdminSection = 'monitor' | 'payments' | 'sessions' | 'analytics' | 'setting
 const FLOW_STEPS: { id: KioskScreen; label: string }[] = [
   { id: 'ATTRACT', label: 'Start' },
   { id: 'FORMAT', label: 'Format' },
-  { id: 'QUANTITY', label: 'Qty' },
+  { id: 'QUANTITY', label: 'Pack' },
   { id: 'PAYMENT', label: 'Pay' },
   { id: 'CAPTURE', label: 'Cam' },
-  { id: 'PREVIEW', label: 'Review' },
-  { id: 'PRINTING', label: 'Print' },
+  { id: 'PREVIEW', label: 'Edit' },
+  { id: 'PRINTING', label: 'Save' },
   { id: 'THANKS', label: 'QR' },
 ];
 
@@ -165,6 +185,16 @@ export function RemoteAdminPortal() {
   const [showPasscode, setShowPasscode] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
+
+  // Firebase Cloud Lock state (authoritative paymentGateway & settings backup)
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [cloudSettings, setCloudSettings] = useState<CloudBoothSettings | null>(null);
+  const [cloudSyncState, setCloudSyncState] = useState<
+    'idle' | 'syncing' | 'synced' | 'needs_backup' | 'error'
+  >('idle');
+  const [cloudSyncMessage, setCloudSyncMessage] = useState<string | null>(null);
+  const cloudRestoredForUidRef = useRef<string | null>(null);
 
   const [section, setSection] = useState<AdminSection>('monitor');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -222,14 +252,6 @@ export function RemoteAdminPortal() {
   const [couponMaxUsesInput, setCouponMaxUsesInput] = useState<string>('');
   const [couponNoteInput, setCouponNoteInput] = useState('');
   const [couponSaving, setCouponSaving] = useState(false);
-
-  // Printer safeguards state
-  const [printerCheckLoading, setPrinterCheckLoading] = useState(false);
-  const [printerCheckResult, setPrinterCheckResult] = useState<{
-    status: string;
-    message: string;
-    checkedAt?: string;
-  } | null>(null);
 
   // Multi-booth targeting & rename state
   const [selectedBoothId, setSelectedBoothId] = useState<string | null>(null);
@@ -311,6 +333,26 @@ export function RemoteAdminPortal() {
         });
       });
   }, []);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setFirebaseAuthReady(true);
+      if (!user) {
+        setCloudSettings(null);
+        setCloudSyncState('idle');
+        setCloudSyncMessage(null);
+        cloudRestoredForUidRef.current = null;
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const isFirebaseAdminCandidate = Boolean(
+    firebaseUser &&
+      firebaseUser.emailVerified &&
+      firebaseUser.email
+  );
 
   const handleSessionExpired = useCallback(() => {
     setToken(null);
@@ -848,6 +890,9 @@ export function RemoteAdminPortal() {
         body: JSON.stringify({ settings: settingsPatch }),
       });
       if (res.status === 401) {
+        if (overview?.config?.paymentGateway) {
+          setDraft((prev) => ({ ...prev, paymentGateway: overview.config.paymentGateway }));
+        }
         handleSessionExpired();
         showToast('Session expired — please sign in again.', true);
         return;
@@ -864,19 +909,150 @@ export function RemoteAdminPortal() {
               ? { ...prev, ...settingsPatch }
               : updatedConfig
           );
+          try {
+            setCloudSyncState('syncing');
+            const savedCloud = await saveCloudBoothSettings(
+              updatedConfig,
+              settingsPatch,
+              cloudSettings
+            );
+            setCloudSettings(savedCloud);
+            setCloudSyncState('synced');
+            setCloudSyncMessage(null);
+          } catch (err) {
+            setCloudSyncState('error');
+            if (isQuotaExceededError(err)) {
+              setCloudSyncMessage(
+                `Daily cloud quota reached. It resets at midnight Pacific. Upgrade: ${getQuotaHelpUrl()}`
+              );
+            } else {
+              setCloudSyncMessage('Saved locally, and updated in real-time database.');
+            }
+          }
         }
         setSaveNotice(noticeText);
         showToast(noticeText, false, 3500);
         void loadOverview(clearDirty || !draftDirtyRef.current);
         setTimeout(() => setSaveNotice(null), 3500);
       } else {
+        if (settingsPatch.paymentGateway && overview?.config?.paymentGateway) {
+          setDraft((prev) => ({ ...prev, paymentGateway: overview.config.paymentGateway }));
+        }
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
         const msg = errData.error || 'Failed to update settings';
         setSaveNotice(msg);
         showToast(msg, true, 4500);
       }
     } catch {
+      if (settingsPatch.paymentGateway && overview?.config?.paymentGateway) {
+        setDraft((prev) => ({ ...prev, paymentGateway: overview.config.paymentGateway }));
+      }
       showToast('Network error — failed to save settings.', true, 4500);
+    }
+  };
+
+  // Restore locked paymentGateway & booth settings from Firestore once after sign-in
+  const syncFromCloud = useCallback(
+    async (manual = false) => {
+      if (!isSignedIn || !overview?.config) return;
+      setCloudSyncState('syncing');
+      setCloudSyncMessage(null);
+      try {
+        let cloud = await loadCloudBoothSettings();
+        if (!cloud && overview?.config) {
+          cloud = await ensureCloudBoothInitialized(overview.config);
+        }
+        if (!cloud) {
+          setCloudSettings(null);
+          setCloudSyncState('needs_backup');
+          if (manual) {
+            showToast('No cloud backup yet — click "Lock Current Settings" to save.', false, 4000);
+          }
+          return;
+        }
+        setCloudSettings(cloud);
+        if (hasCloudConfigDrift(overview.config, cloud) || manual) {
+          const patch = cloudSettingsToPatch(cloud);
+          const res = await fetch('/api/admin/remote-config', {
+            method: 'PUT',
+            headers: getAdminHeaders(true),
+            credentials: 'same-origin',
+            body: JSON.stringify({ settings: patch }),
+          });
+          if (res.ok) {
+            const restored = (await res.json()) as PublicKioskConfig;
+            setOverview((prev) => (prev ? { ...prev, config: restored } : prev));
+            setDraft(restored);
+            draftDirtyRef.current = false;
+            showToast(
+              `Restored locked payment method (${restored.paymentGateway === 'razorpay' ? 'Razorpay' : restored.paymentGateway === 'upi_direct' ? 'Direct UPI' : 'Sandbox'}) from cloud.`,
+              false,
+              4500
+            );
+          }
+        }
+        setCloudSyncState('synced');
+      } catch (err) {
+        setCloudSyncState('error');
+        if (isQuotaExceededError(err)) {
+          setCloudSyncMessage(
+            `Daily cloud quota reached. Resets at midnight Pacific.`
+          );
+        } else {
+          setCloudSyncMessage('Could not access cloud database.');
+        }
+      }
+    },
+    [getAdminHeaders, isSignedIn, overview?.config, showToast]
+  );
+
+  useEffect(() => {
+    if (!isSignedIn || !overview?.config) return;
+    if (cloudRestoredForUidRef.current === 'synced') return;
+    cloudRestoredForUidRef.current = 'synced';
+    void syncFromCloud(false);
+  }, [isSignedIn, overview?.config, syncFromCloud]);
+
+  const handleGoogleCloudSignIn = async () => {
+    try {
+      setCloudSyncMessage(null);
+      setCloudSyncState('syncing');
+      await signInWithPopup(auth, googleProvider);
+      cloudRestoredForUidRef.current = null;
+    } catch (err) {
+      setCloudSyncState('error');
+      const code = (err as { code?: string })?.code;
+      if (code !== 'auth/popup-closed-by-user') {
+        setCloudSyncMessage('Google sign-in failed. Please allow popups and try again.');
+      } else {
+        setCloudSyncState('idle');
+      }
+    }
+  };
+
+  const handleGoogleCloudSignOut = async () => {
+    await signOut(auth);
+    showToast('Cloud backup account disconnected.');
+  };
+
+  const handleBackupNowToCloud = async () => {
+    if (!overview?.config) return;
+    setCloudSyncState('syncing');
+    setCloudSyncMessage(null);
+    try {
+      const saved = await saveCloudBoothSettings(overview.config, {}, cloudSettings);
+      setCloudSettings(saved);
+      setCloudSyncState('synced');
+      showToast('Current payment method & settings locked in real-time database.');
+    } catch (err) {
+      setCloudSyncState('error');
+      if (isQuotaExceededError(err)) {
+        setCloudSyncMessage(
+          `Daily cloud quota reached. Resets at midnight Pacific.`
+        );
+      } else {
+        setCloudSyncMessage('Could not lock settings in cloud database.');
+      }
     }
   };
 
@@ -903,45 +1079,16 @@ export function RemoteAdminPortal() {
             galleryRetentionHours: draft.galleryRetentionHours,
             cameraFacing: draft.cameraFacing,
             mirrorPreview: draft.mirrorPreview,
-            autoPrintDialog: draft.autoPrintDialog,
-            printerProfile: draft.printerProfile,
-            selphyPrinterIp: draft.selphyPrinterIp,
             studioFillLight: draft.studioFillLight,
             simulatedCamera: draft.simulatedCamera,
             soundEnabled: draft.soundEnabled,
             voicePromptsEnabled: draft.voicePromptsEnabled,
             eventLogoEnabled: draft.eventLogoEnabled,
-            lowPaperThreshold: draft.lowPaperThreshold,
             gstPercent: draft.gstPercent,
             gstin: draft.gstin,
             outOfServiceMessage: draft.outOfServiceMessage,
           };
     await pushConfigPatch(settingsPatch, 'Saved and synced to booth', true);
-  };
-
-  const handleResetMedia = async () => {
-    if (!isSignedIn) return;
-    try {
-      const res = await fetch('/api/admin/remote-reset-media', {
-        method: 'POST',
-        headers: getAdminHeaders(),
-        credentials: 'same-origin',
-      });
-      if (res.status === 401) {
-        handleSessionExpired();
-        showToast('Session expired — please sign in again.', true);
-        return;
-      }
-      if (res.ok) {
-        showToast('Paper counter reset to full capacity.');
-        void loadOverview(true);
-      } else {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
-        showToast(errData.error || 'Failed to reset paper counter.', true, 4500);
-      }
-    } catch {
-      showToast('Network error — could not reset paper counter.', true, 4500);
-    }
   };
 
   const handleApprovePayment = async (paymentId: string) => {
@@ -1299,66 +1446,6 @@ export function RemoteAdminPortal() {
     }
   };
 
-  const handleCheckPrinterStatus = async () => {
-    if (!isSignedIn || printerCheckLoading) return;
-    setPrinterCheckLoading(true);
-    try {
-      const res = await fetch('/api/admin/printer-status', {
-        method: 'POST',
-        headers: getAdminHeaders(true),
-        credentials: 'same-origin',
-        body: JSON.stringify({ ip: draft.selphyPrinterIp || config?.selphyPrinterIp || '' }),
-      });
-      if (res.status === 401) {
-        handleSessionExpired();
-        showToast('Session expired — please sign in again.', true);
-        return;
-      }
-      const data = (await res.json().catch(() => ({}))) as {
-        status?: string;
-        message?: string;
-        checkedAt?: string;
-      };
-      setPrinterCheckResult({
-        status: data.status || (res.ok ? 'ok' : 'error'),
-        message: data.message || (res.ok ? 'Printer status checked.' : 'Printer check failed.'),
-        checkedAt: data.checkedAt,
-      });
-    } catch {
-      setPrinterCheckResult({
-        status: 'error',
-        message: 'Could not reach server to check printer.',
-      });
-    } finally {
-      setPrinterCheckLoading(false);
-    }
-  };
-
-  const handleRetryPrintJob = async (jobId: string) => {
-    if (!isSignedIn) return;
-    try {
-      const res = await fetch(`/api/admin/print-jobs/${encodeURIComponent(jobId)}/retry`, {
-        method: 'POST',
-        headers: getAdminHeaders(),
-        credentials: 'same-origin',
-      });
-      if (res.status === 401) {
-        handleSessionExpired();
-        showToast('Session expired — please sign in again.', true);
-        return;
-      }
-      if (res.ok) {
-        showToast('Print job sent back to booth queue.');
-        void loadOverview();
-      } else {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
-        showToast(errData.error || 'Failed to retry print job.', true, 4000);
-      }
-    } catch {
-      showToast('Network error — could not retry print job.', true, 4000);
-    }
-  };
-
   const handleSaveBoothLabel = async (boothId: string) => {
     const label = boothLabelInput.trim();
     if (!isSignedIn || !label) return;
@@ -1396,7 +1483,6 @@ export function RemoteAdminPortal() {
   const payments = overview?.payments || [];
   const sessions = overview?.sessions || [];
   const coupons = overview?.coupons || [];
-  const printJobs = overview?.printJobs || [];
   const booths = overview?.booths || [];
   const analytics = overview?.analytics;
 
@@ -1593,15 +1679,10 @@ export function RemoteAdminPortal() {
       sessions.filter((s) => {
         if (galleryFilter === 'strips') return s.format === 'strips';
         if (galleryFilter === 'newspaper') return s.format === 'newspaper';
-        if (galleryFilter === 'printed') return s.hasImage && s.status === 'printed';
+        if (galleryFilter === 'printed') return s.hasImage;
         return true;
       }),
     [sessions, galleryFilter]
-  );
-
-  const latestPrintableSession = useMemo(
-    () => sessions.find((s) => s.hasImage) || null,
-    [sessions]
   );
 
   const paymentAlertCount = useMemo(
@@ -1832,15 +1913,15 @@ export function RemoteAdminPortal() {
               </div>
             </div>
             <div className="p-3.5 sm:p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24]">
-              <div className="text-xs text-[#A89F91]">Today's Prints</div>
+              <div className="text-xs text-[#A89F91]">Today&apos;s Sessions</div>
               <div className="font-mono text-xl sm:text-2xl font-bold tabular-nums mt-1">
                 {summary.todayCount}
               </div>
             </div>
             <div className="p-3.5 sm:p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24]">
-              <div className="text-xs text-[#A89F91]">Paper Left</div>
+              <div className="text-xs text-[#A89F91]">Saved Galleries</div>
               <div className="font-mono text-xl sm:text-2xl font-bold tabular-nums mt-1">
-                {summary.mediaRemaining} / {summary.mediaCapacity}
+                {sessions.filter((item) => item.hasImage).length}
               </div>
             </div>
             <div className="col-span-2 lg:col-span-1 p-3.5 sm:p-4 rounded-xl bg-[#1C1A17] border border-[#2E2A24] flex lg:block items-center justify-between">
@@ -1887,30 +1968,6 @@ export function RemoteAdminPortal() {
                 <span>All Dates</span>
               </button>
             </div>
-          </div>
-        )}
-
-        {/* Low Paper Supply Alert */}
-        {summary && summary.mediaRemaining <= (config?.lowPaperThreshold ?? 20) && (
-          <div className="p-4 rounded-xl bg-red-950/50 border border-red-700/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-bold text-red-200">
-                  Low Print Paper: {summary.mediaRemaining} sheets remaining
-                </div>
-                <div className="text-xs sm:text-sm text-red-200/80">
-                  Below alert threshold ({config?.lowPaperThreshold ?? 20}). Refill the paper cassette soon and tap Reset Paper Roll.
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleResetMedia()}
-              className="min-h-[44px] px-4 rounded-xl bg-red-800 hover:bg-red-700 text-white font-bold text-xs sm:text-sm whitespace-nowrap shrink-0"
-            >
-              Reset Paper Roll
-            </button>
           </div>
         )}
 
@@ -1974,7 +2031,31 @@ export function RemoteAdminPortal() {
 
         {/* Section: Live Monitor & Remote Control */}
         {section === 'monitor' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="space-y-4">
+            {!firebaseUser && (
+              <div className="p-3.5 sm:p-4 rounded-2xl bg-amber-500/10 border border-amber-400/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                  <Lock className="w-5 h-5 text-amber-300 shrink-0 mt-0.5 sm:mt-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-[#F5F2EB]">
+                      Lock your payment method so it stops changing
+                    </div>
+                    <p className="text-xs text-[#D6CBB8] leading-relaxed">
+                      Sign in once with Google ({BOOTSTRAPPED_ADMIN_EMAIL}) to lock Sandbox, Direct UPI, or Razorpay in the cloud across restarts.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleCloudSignIn()}
+                  disabled={!firebaseAuthReady || cloudSyncState === 'syncing'}
+                  className="min-h-[42px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] font-bold text-xs shrink-0 transition-colors disabled:opacity-50"
+                >
+                  Sign in with Google
+                </button>
+              </div>
+            )}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Left Column: Live Camera View + Quick Power Deck + Screen Mirror */}
             <div className="lg:col-span-7 space-y-5">
               {/* Live Camera & Viewfinder Card */}
@@ -2428,20 +2509,6 @@ export function RemoteAdminPortal() {
                     )}
                     <span>Sound: {config?.soundEnabled ? 'ON' : 'Muted'}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void pushConfigPatch(
-                        { autoPrintDialog: !config?.autoPrintDialog },
-                        config?.autoPrintDialog ? 'Auto-Print OFF' : 'Auto-Print ON'
-                      )
-                    }
-                    className="min-h-[50px] px-4 rounded-xl bg-[#26231E] hover:bg-[#322E27] font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 whitespace-nowrap"
-                  >
-                    <Printer className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span>Auto-Print: {config?.autoPrintDialog ? 'ON' : 'OFF'}</span>
-                  </button>
                 </div>
 
                 {/* Custom Pause Screen Message */}
@@ -2522,53 +2589,14 @@ export function RemoteAdminPortal() {
                 </div>
               </div>
 
-              {/* Multi-Booth Registry & Printer Safeguards */}
-              <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Connected Booths */}
+              {booths.length > 0 && (
+                <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
                   <div className="flex items-center gap-2">
                     <Wifi className="w-4 h-4 text-amber-400" />
-                    <h3 className="font-display text-lg font-bold">Printer &amp; Booths</h3>
+                    <h3 className="font-display text-lg font-bold">Connected Booths</h3>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={printerCheckLoading}
-                      onClick={() => void handleCheckPrinterStatus()}
-                      className="min-h-[40px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Wifi className="w-3.5 h-3.5 text-amber-400" />
-                      <span>{printerCheckLoading ? 'Checking...' : 'Check Printer Online'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void sendCommand('TEST_PRINT', {
-                          targetBoothId: selectedBoothId || undefined,
-                        })
-                      }
-                      className="min-h-[40px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Send Test Print</span>
-                    </button>
-                  </div>
-                </div>
 
-                {printerCheckResult && (
-                  <div
-                    className={`p-3 rounded-xl border text-xs ${
-                      printerCheckResult.status === 'reachable'
-                        ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
-                        : printerCheckResult.status === 'error'
-                          ? 'bg-red-950/40 border-red-700/60 text-red-200'
-                          : 'bg-[#141311] border-[#322E27] text-[#EAE4D7]'
-                    }`}
-                  >
-                    {printerCheckResult.message}
-                  </div>
-                )}
-
-                {booths.length > 0 && (
                   <div className="space-y-2 pt-2 border-t border-[#2A2620]">
                     <div className="flex items-center justify-between text-xs text-[#A89F91]">
                       <span>Connected Booths ({booths.length})</span>
@@ -2672,8 +2700,8 @@ export function RemoteAdminPortal() {
                       })}
                     </div>
                   </div>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
             {/* Right Column: Session Commands + VIP Launch + Activity Log */}
@@ -2730,8 +2758,8 @@ export function RemoteAdminPortal() {
                     disabled={telemetry?.screen !== 'PREVIEW'}
                     className="min-h-[48px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] disabled:opacity-45 text-[#F5F2EB] font-semibold text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap"
                   >
-                    <Printer className="w-4 h-4 shrink-0" />
-                    <span>Force Print</span>
+                    <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>Save &amp; QR</span>
                   </button>
 
                   <button
@@ -2742,23 +2770,6 @@ export function RemoteAdminPortal() {
                     <RefreshCw className="w-4 h-4 shrink-0" />
                     <span>Reset Home</span>
                   </button>
-
-                  {latestPrintableSession && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void sendCommand('REPRINT_SESSION', {
-                          galleryToken: latestPrintableSession.galleryToken,
-                        })
-                      }
-                      className="col-span-2 min-h-[46px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB] font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 whitespace-nowrap"
-                    >
-                      <Printer className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>
-                        Reprint Last ({latestPrintableSession.format}) on Booth
-                      </span>
-                    </button>
-                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-[#2A2620]">
@@ -2909,6 +2920,7 @@ export function RemoteAdminPortal() {
               </div>
             </div>
           </div>
+          </div>
         )}
 
         {/* Section: Payment Gateway & Refunds */}
@@ -2944,6 +2956,98 @@ export function RemoteAdminPortal() {
                     ? 'Private Free Mode (Payments Off)'
                     : 'Paid Booth Mode (Payments On)'}
                 </button>
+              </div>
+
+              {/* Cloud Lock Backup Bar (Firebase Firestore) */}
+              <div className="p-3.5 sm:p-4 rounded-xl bg-[#141311] border border-[#2E2A24] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                      cloudSyncState === 'synced'
+                        ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                        : cloudSyncState === 'error'
+                          ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                          : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                    }`}
+                  >
+                    {cloudSyncState === 'synced' ? (
+                      <Cloud className="w-4 h-4" />
+                    ) : cloudSyncState === 'error' ? (
+                      <CloudOff className="w-4 h-4" />
+                    ) : (
+                      <Lock className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-[#F5F2EB] flex items-center gap-2 flex-wrap">
+                      <span>Cloud Payment Lock</span>
+                      {cloudSyncState === 'synced' && (
+                        <span className="text-[11px] font-semibold text-emerald-400">
+                          Synced · {firebaseUser?.email}
+                        </span>
+                      )}
+                      {cloudSyncState === 'needs_backup' && (
+                        <span className="text-[11px] font-semibold text-amber-300">
+                          Ready to lock
+                        </span>
+                      )}
+                      {cloudSyncState === 'syncing' && (
+                        <span className="text-[11px] font-semibold text-[#A89F91]">
+                          Syncing...
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[#A89F91] mt-0.5 leading-relaxed">
+                      {cloudSyncMessage
+                        ? cloudSyncMessage
+                        : firebaseUser
+                          ? cloudSyncState === 'synced'
+                            ? 'Your selected payment method stays locked in the cloud across every restart.'
+                            : 'Save your current payment method to the cloud so it never resets after restarts.'
+                          : 'Sign in once with Google to permanently lock your payment method across restarts.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {!firebaseUser ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleGoogleCloudSignIn()}
+                      disabled={!firebaseAuthReady || cloudSyncState === 'syncing'}
+                      className="min-h-[40px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] font-bold text-xs transition-colors disabled:opacity-50"
+                    >
+                      Sign in with Google
+                    </button>
+                  ) : (
+                    <>
+                      {cloudSyncState !== 'synced' ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleBackupNowToCloud()}
+                          disabled={cloudSyncState === 'syncing'}
+                          className="min-h-[40px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] font-bold text-xs transition-colors disabled:opacity-50"
+                        >
+                          Lock Current Settings
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void syncFromCloud(true)}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-[#25221C] border border-[#3A352D] hover:border-amber-400/60 text-[#F5F2EB] font-semibold text-xs transition-colors"
+                        >
+                          Restore Now
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleGoogleCloudSignOut()}
+                        className="min-h-[40px] px-3 rounded-xl bg-[#1F1C18] border border-[#342F28] text-[#A89F91] hover:text-[#F5F2EB] font-semibold text-xs transition-colors"
+                      >
+                        Disconnect
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
@@ -3633,7 +3737,7 @@ export function RemoteAdminPortal() {
                   Captured Sessions & Gallery
                 </h2>
                 <p className="text-xs sm:text-sm text-[#A89F91]">
-                  {sessions.length} sessions · {sessionBreakdown.printed} printed ({sessionBreakdown.strips} strips, {sessionBreakdown.newspaper} newspaper)
+                  {sessions.length} sessions · {sessionBreakdown.printed} saved ({sessionBreakdown.strips} strips, {sessionBreakdown.newspaper} newspaper)
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -3643,7 +3747,7 @@ export function RemoteAdminPortal() {
                       { id: 'all', label: 'All' },
                       { id: 'strips', label: 'Strips' },
                       { id: 'newspaper', label: 'Newspaper' },
-                      { id: 'printed', label: 'Printed' },
+                      { id: 'printed', label: 'Saved' },
                     ] as const
                   ).map((f) => (
                     <button
@@ -3800,18 +3904,6 @@ export function RemoteAdminPortal() {
                               <Download className="w-3.5 h-3.5" />
                               <span>Save</span>
                             </a>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void sendCommand('REPRINT_SESSION', {
-                                  galleryToken: s.galleryToken,
-                                })
-                              }
-                              className="min-h-[44px] min-w-[44px] px-3 rounded-lg bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center justify-center gap-1.5"
-                              title="Reprint on booth"
-                            >
-                              <Printer className="w-3.5 h-3.5 text-amber-400" />
-                            </button>
                             <a
                               href={`/g/${s.galleryToken}`}
                               target="_blank"
@@ -3867,7 +3959,7 @@ export function RemoteAdminPortal() {
                     Daily Analytics &amp; Tax Summary
                   </h2>
                   <p className="text-xs sm:text-sm text-[#A89F91]">
-                    Last 7 days revenue, print volume, peak hours, and GST-ready invoice export.
+                    Last 7 days revenue, session volume, peak hours, and GST-ready invoice export.
                   </p>
                 </div>
                 <button
@@ -3909,10 +4001,10 @@ export function RemoteAdminPortal() {
               </div>
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                {/* Pure-SVG Last 7 Days Revenue & Prints Chart */}
+                {/* Pure-SVG Last 7 Days Revenue & Sessions Chart */}
                 <div className="lg:col-span-7 bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-5 space-y-4">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-display text-lg font-bold">Last 7 Days Revenue &amp; Prints</h3>
+                    <h3 className="font-display text-lg font-bold">Last 7 Days Revenue &amp; Sessions</h3>
                     <div className="flex items-center gap-3 text-xs text-[#A89F91]">
                       <span className="flex items-center gap-1.5">
                         <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" />
@@ -3920,12 +4012,12 @@ export function RemoteAdminPortal() {
                       </span>
                       <span className="flex items-center gap-1.5">
                         <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400" />
-                        <span>Prints</span>
+                        <span>Sessions</span>
                       </span>
                     </div>
                   </div>
                   <div className="w-full overflow-x-auto">
-                    <svg viewBox="0 0 560 220" className="w-full min-w-[420px] h-52" role="img" aria-label="Last 7 days revenue and prints chart">
+                    <svg viewBox="0 0 560 220" className="w-full min-w-[420px] h-52" role="img" aria-label="Last 7 days revenue and sessions chart">
                       {[0, 0.25, 0.5, 0.75, 1].map((t) => {
                         const y = 175 - t * 145;
                         return (
@@ -4110,20 +4202,13 @@ export function RemoteAdminPortal() {
           );
         })()}
 
-        {/* Section: Remote Settings & Supplies */}
+        {/* Section: Remote Settings */}
         {section === 'settings' && (
           <div className="bg-[#1C1A17] border border-[#2E2A24] rounded-2xl p-4 sm:p-6 space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="font-display text-xl sm:text-2xl font-bold">
                 Remote Booth Configuration
               </h2>
-              <button
-                type="button"
-                onClick={() => void handleResetMedia()}
-                className="min-h-[44px] px-4 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs sm:text-sm font-semibold"
-              >
-                Reset Paper Roll ({config?.mediaRemaining}/{config?.mediaCapacity})
-              </button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -4180,7 +4265,7 @@ export function RemoteAdminPortal() {
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-xs text-[#A89F91]">Photo Strip Paper Theme</span>
+                <span className="text-xs text-[#A89F91]">Photo Strip Frame Theme</span>
                 <select
                   value={draft.stripTheme || 'cream'}
                   onChange={(e) =>
@@ -4241,7 +4326,7 @@ export function RemoteAdminPortal() {
                 <div className="min-w-0">
                   <div className="font-semibold text-sm">Custom Event Logo</div>
                   <div className="text-xs text-[#A89F91]">
-                    Shown subtly on the Attract screen and stamped on printed strips &amp; newspapers. PNG, JPG, or WebP (max 2 MB).
+                    Shown subtly on the Attract screen and stamped on photo strips &amp; newspapers. PNG, JPG, or WebP (max 2 MB).
                   </div>
                 </div>
               </div>
@@ -4395,17 +4480,6 @@ export function RemoteAdminPortal() {
                 />
               </label>
               <label className="flex items-center justify-between p-4 rounded-xl bg-[#141311] border border-[#2E2A24] cursor-pointer text-sm">
-                <span>Auto System Print</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(draft.autoPrintDialog)}
-                  onChange={(e) =>
-                    updateDraft((d) => ({ ...d, autoPrintDialog: e.target.checked }))
-                  }
-                  className="w-5 h-5 accent-amber-400"
-                />
-              </label>
-              <label className="flex items-center justify-between p-4 rounded-xl bg-[#141311] border border-[#2E2A24] cursor-pointer text-sm">
                 <span>Simulated Camera</span>
                 <input
                   type="checkbox"
@@ -4438,21 +4512,8 @@ export function RemoteAdminPortal() {
               </label>
             </div>
 
-            {/* Paper Alert Threshold & GST Invoice Settings */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
-              <label className="block space-y-1">
-                <span className="text-xs text-[#A89F91]">Low Paper Alert Threshold (sheets)</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  value={draft.lowPaperThreshold ?? 20}
-                  onChange={(e) =>
-                    updateDraft((d) => ({ ...d, lowPaperThreshold: Number(e.target.value) }))
-                  }
-                  className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm tabular-nums"
-                />
-              </label>
+            {/* GST Invoice Settings */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
               <label className="block space-y-1">
                 <span className="text-xs text-[#A89F91]">GST Rate (%)</span>
                 <input
@@ -4482,42 +4543,6 @@ export function RemoteAdminPortal() {
               </label>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
-              <label className="block space-y-1">
-                <span className="text-xs text-[#A89F91]">Printer Model</span>
-                <select
-                  value={draft.printerProfile || 'canon_selphy_cp1500'}
-                  onChange={(e) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      printerProfile:
-                        e.target.value === 'system_default'
-                          ? 'system_default'
-                          : 'canon_selphy_cp1500',
-                    }))
-                  }
-                  className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm"
-                >
-                  <option value="canon_selphy_cp1500">Canon SELPHY CP1500 (4×6 Postcard)</option>
-                  <option value="system_default">System Default Printer</option>
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="text-xs text-[#A89F91]">
-                  Canon SELPHY CP1500 LAN IP (Optional)
-                </span>
-                <input
-                  type="text"
-                  placeholder="Optional e.g. 192.168.1.50 (blank = AirPrint / USB)"
-                  value={draft.selphyPrinterIp || ''}
-                  onChange={(e) =>
-                    updateDraft((d) => ({ ...d, selphyPrinterIp: e.target.value }))
-                  }
-                  className="w-full h-11 px-3 rounded-xl bg-[#12110F] border border-[#322E27] text-sm font-mono"
-                />
-              </label>
-            </div>
-
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
               <span className="text-sm text-amber-400">{saveNotice || ''}</span>
               <button
@@ -4527,81 +4552,6 @@ export function RemoteAdminPortal() {
               >
                 Push Settings to Tablet
               </button>
-            </div>
-
-            {/* Print Queue & Failed Job Retry */}
-            <div className="pt-5 border-t border-[#2E2A24] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="font-display text-lg font-bold">Print Queue &amp; Retry</h3>
-                  <p className="text-xs text-[#A89F91]">
-                    Recent print jobs dispatched from the booth. Retry any failed or skipped job in one tap.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={printerCheckLoading}
-                    onClick={() => void handleCheckPrinterStatus()}
-                    className="min-h-[40px] px-3 rounded-xl bg-[#26231E] hover:bg-[#322E27] text-xs font-semibold flex items-center gap-1.5"
-                  >
-                    <Wifi className="w-3.5 h-3.5 text-amber-400" />
-                    <span>{printerCheckLoading ? 'Checking...' : 'Check Printer'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void sendCommand('TEST_PRINT')}
-                    className="min-h-[40px] px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141311] text-xs font-bold flex items-center gap-1.5"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    <span>Test Print</span>
-                  </button>
-                </div>
-              </div>
-
-              {printJobs.length === 0 ? (
-                <div className="text-xs text-[#8E8679] py-3">No print jobs logged yet.</div>
-              ) : (
-                <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
-                  {printJobs.slice(0, 25).map((job) => (
-                    <div
-                      key={job.id}
-                      className="p-3 rounded-xl bg-[#141311] border border-[#2E2A24] flex flex-wrap items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold capitalize text-[#EAE4D7]">
-                          {job.format} · {job.copies} cop{job.copies === 1 ? 'y' : 'ies'} ·{' '}
-                          <span className="font-mono text-[#A89F91]">{job.mode}</span>
-                        </div>
-                        <div className="text-[#8E8679] tabular-nums">
-                          {new Date(job.createdAt).toLocaleString()}
-                          {job.error ? ` · ${job.error}` : ''}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span
-                          className={`uppercase font-bold text-[10px] px-2 py-0.5 rounded ${
-                            job.status === 'failed'
-                              ? 'bg-red-950/70 text-red-300 border border-red-700/50'
-                              : job.status === 'queued'
-                                ? 'bg-amber-500/20 text-amber-300 border border-amber-400/40'
-                                : 'bg-emerald-950/60 text-emerald-300 border border-emerald-700/40'
-                          }`}
-                        >
-                          {job.status}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleRetryPrintJob(job.id)}
-                          className="min-h-[34px] px-3 rounded-lg bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB] font-semibold"
-                        >
-                          Retry
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
             </div>
 
             {/* Data Cleanup & Excel Export */}
@@ -4636,6 +4586,14 @@ export function RemoteAdminPortal() {
                 >
                   <Download className="w-4 h-4" />
                   <span>Download Android APK</span>
+                </a>
+                <a
+                  href="/api/download/windows-kiosk"
+                  download="ClickMadi-Windows-App.zip"
+                  className="min-h-[44px] px-4 rounded-xl bg-[#26231E] hover:bg-[#322E27] border border-emerald-400/35 text-emerald-300 text-xs sm:text-sm font-bold flex items-center gap-2 whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download Windows App (.zip)</span>
                 </a>
                 <PWAInstallButton showGuideWhenUnavailable />
 
@@ -4755,19 +4713,6 @@ export function RemoteAdminPortal() {
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    void sendCommand('REPRINT_SESSION', {
-                      galleryToken: lightboxSession.galleryToken,
-                    });
-                    setLightboxSession(null);
-                  }}
-                  className="min-h-[40px] px-3.5 rounded-lg bg-[#26231E] hover:bg-[#322E27] text-[#F5F2EB] text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <Printer className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Reprint</span>
-                </button>
                 <a
                   href={`/api/gallery/${lightboxSession.galleryToken}/image?download=1`}
                   download={`click-madi-${lightboxSession.galleryToken}.png`}

@@ -4,7 +4,9 @@ import type {
   PhotoEditAdjustments,
   PhotoFilterPreset,
   PhotoStyle,
+  PrintBorderStyle,
   PrintFormat,
+  PrintLayoutId,
   StripTheme,
 } from './kioskTypes';
 
@@ -185,6 +187,7 @@ function drawCover(
 
 export interface ComposeOptions {
   format: PrintFormat;
+  layout?: PrintLayoutId;
   style: PhotoStyle;
   poses: string[];
   edits?: PhotoEditAdjustments;
@@ -209,10 +212,30 @@ async function waitForFontsBriefly(): Promise<void> {
 
 export async function composePrintDataUrl(opts: ComposeOptions): Promise<string> {
   await waitForFontsBriefly();
-  if (opts.format === 'newspaper') {
-    return composeNewspaper(opts);
+  const activeLayout: PrintLayoutId =
+    opts.layout ||
+    opts.edits?.layout ||
+    (opts.format === 'newspaper' ? 'newspaper_4x6' : 'classic_strips');
+  const resolvedTheme: StripTheme = opts.edits?.stripTheme || opts.stripTheme || 'cream';
+  const mergedOpts: ComposeOptions = { ...opts, layout: activeLayout, stripTheme: resolvedTheme };
+
+  switch (activeLayout) {
+    case 'grid_2x2':
+      return composeGrid2x2(mergedOpts);
+    case 'hero_plus_strip':
+      return composeHeroPlusStrip(mergedOpts);
+    case 'polaroid_collage':
+      return composePolaroidCollage(mergedOpts);
+    case 'film_contact':
+      return composeFilmContact(mergedOpts);
+    case 'single_feature':
+      return composeSingleFeature(mergedOpts);
+    case 'newspaper_4x6':
+      return composeNewspaper(mergedOpts, true);
+    case 'classic_strips':
+    default:
+      return composeStrips(mergedOpts);
   }
-  return composeStrips(opts);
 }
 
 const STRIP_THEMES: Record<
@@ -336,75 +359,86 @@ function drawStickersInRect(
   ctx.restore();
 }
 
+function getFrameInk(theme: StripTheme, palette: (typeof STRIP_THEMES)[StripTheme]): string {
+  if (theme === 'gold') return '#A88132';
+  if (theme === 'rose') return '#9B5768';
+  if (theme === 'obsidian') return '#D4B26A';
+  if (theme === 'blush') return '#6E4C43';
+  if (theme === 'sage') return '#3A4F3D';
+  return palette.text;
+}
+
+function drawFrameBorder(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  theme: StripTheme,
+  palette: (typeof STRIP_THEMES)[StripTheme],
+  style: PrintBorderStyle = 'double'
+): void {
+  if (style === 'none') return;
+  const ink = getFrameInk(theme, palette);
+  ctx.save();
+  ctx.strokeStyle = ink;
+
+  if (style === 'classic') {
+    ctx.lineWidth = 4;
+    ctx.strokeRect(x, y, w, h);
+  } else if (style === 'double') {
+    ctx.lineWidth = 4.5;
+    ctx.strokeRect(x, y, w, h);
+    ctx.lineWidth = 1.75;
+    ctx.strokeRect(x + 9, y + 9, w - 18, h - 18);
+  } else if (style === 'bold') {
+    ctx.lineWidth = 11;
+    ctx.strokeRect(x + 4, y + 4, w - 8, h - 8);
+  }
+  ctx.restore();
+}
+
 async function composeStrips(opts: ComposeOptions): Promise<string> {
-  // 4x6 inch sheet at 300 DPI = 1800 x 1200 px (two 2x6 vertical strips side by side)
-  const W = 1800;
-  const H = 1200;
+  // Exact 4x6 inch portrait sheet at 300 DPI = 1200 x 1800 px (two true tall 2x6 vertical strips side by side)
+  const W = 1200;
+  const H = 1800;
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const ctx = canvas.getContext('2d')!;
-  const palette = STRIP_THEMES[opts.stripTheme || 'cream'] || STRIP_THEMES.cream;
+  const assets = await prepareLayoutAssets(opts);
+  const { palette, processedFrames, qrImg, eventLogoImg, dateStr, zoom, customCaption } = assets;
+  const theme: StripTheme = opts.stripTheme || 'cream';
+  const borderStyle: PrintBorderStyle = opts.edits?.borderStyle || 'double';
+  const photoBorderInk = getFrameInk(theme, palette);
 
   ctx.fillStyle = palette.bg;
   ctx.fillRect(0, 0, W, H);
 
+  // Subtle center cut guide separating the two exact 2x6 strips
   ctx.save();
   ctx.strokeStyle = palette.cut;
   ctx.lineWidth = 2;
-  ctx.setLineDash([10, 10]);
+  ctx.setLineDash([12, 12]);
   ctx.beginPath();
-  ctx.moveTo(W / 2, 24);
-  ctx.lineTo(W / 2, H - 24);
+  ctx.moveTo(W / 2, 16);
+  ctx.lineTo(W / 2, H - 16);
   ctx.stroke();
   ctx.restore();
 
-  const safePoses = opts.poses.length > 0 ? opts.poses : [];
-  const processedFrames = await Promise.all(
-    safePoses.map((pose) => process(pose, opts.style, opts.edits))
-  );
-
-  let stripQrImg: HTMLImageElement | null = null;
-  if (opts.galleryUrl) {
-    try {
-      const qrDataUrl = await QRCode.toDataURL(opts.galleryUrl, {
-        margin: 1,
-        width: 96,
-        color: { dark: palette.qrInk, light: palette.qrBg },
-      });
-      stripQrImg = await loadImage(qrDataUrl);
-    } catch {
-      stripQrImg = null;
-    }
-  }
-
-  let eventLogoImg: HTMLImageElement | null = null;
-  if (opts.eventLogoUrl) {
-    try {
-      eventLogoImg = await loadImage(opts.eventLogoUrl);
-    } catch {
-      eventLogoImg = null;
-    }
-  }
-
-  const dateStr = new Date().toLocaleDateString('en-IN', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
-
-  const zoom = opts.edits?.zoom ?? 1;
-  const customCaption = opts.edits?.caption?.trim() || '';
+  const stripW = W / 2; // 600 px = 2.0 in
+  const padX = 44; // generous breathing room inside each strip's 4-sided border
+  const topPad = 60;
+  const slotGap = 28;
+  const slotW = stripW - padX * 2; // 512 px
+  const slotH = 456; // 512 / 456 = 1.12:1 classic square-ish photobooth frame
 
   for (let stripIdx = 0; stripIdx < 2; stripIdx++) {
-    const stripX = stripIdx * 900;
-    const padX = 56;
-    const topPad = 44;
-    const slotGap = 22;
-    const footerH = 128;
-    const slotW = 900 - padX * 2;
-    const availableH = H - topPad - footerH - slotGap * 2;
-    const slotH = Math.floor(availableH / 3);
+    const stripX = stripIdx * stripW;
+    const centerX = stripX + stripW / 2;
+
+    // Complete 4-sided strip border so both halves remain framed after cutting down the middle
+    drawFrameBorder(ctx, stripX + 16, 18, stripW - 32, H - 36, theme, palette, borderStyle);
 
     for (let row = 0; row < 3; row++) {
       const poseIndex =
@@ -425,65 +459,649 @@ async function composeStrips(opts: ComposeOptions): Promise<string> {
         drawStickersInRect(ctx, opts.edits?.stickers, x, y, slotW, slotH);
       }
 
-      ctx.strokeStyle = palette.border;
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = borderStyle === 'none' ? palette.border : photoBorderInk;
+      ctx.lineWidth = borderStyle === 'bold' ? 4 : borderStyle === 'none' ? 2 : 3;
       ctx.strokeRect(x, y, slotW, slotH);
     }
 
-    const footerTop = H - footerH + 12;
+    // Centered editorial footer matching tall 2x6 reference strip
+    const photosBottom = topPad + 3 * slotH + 2 * slotGap; // ~1520
+    const footerCenterTop = photosBottom + 48;
     const headlineLine = (customCaption || opts.brandFooter).toUpperCase();
     const subLine = customCaption
       ? `${opts.brandFooter.toUpperCase()}  ·  ${dateStr}`
-      : `${dateStr}  ·  ${stripQrImg ? 'SCAN QR FOR DIGITAL COPY' : `STRIP ${stripIdx + 1} OF 2`}`;
+      : `4×6 DUAL STRIP  ·  ${dateStr}`;
 
-    if (stripQrImg) {
-      const qrSize = 84;
-      const qrX = stripX + 900 - padX - qrSize;
-      const qrY = footerTop + 4;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = palette.text;
+    ctx.font = '800 32px "Fraunces", Georgia, serif';
+    ctx.fillText(headlineLine, centerX, footerCenterTop + 14, slotW - 12);
+
+    ctx.fillStyle = palette.sub;
+    ctx.font = '600 17px "JetBrains Mono", monospace';
+    ctx.fillText(subLine, centerX, footerCenterTop + 48, slotW - 12);
+
+    // Optional compact logo & QR neatly centered below title
+    const extrasY = footerCenterTop + 72;
+    if (eventLogoImg && qrImg) {
+      drawLogoContain(ctx, eventLogoImg, centerX - 110, extrasY + 4, 84, 84, 'center');
+      const qrSize = 86;
+      const qrX = centerX + 24;
       ctx.fillStyle = palette.qrBg;
-      ctx.fillRect(qrX - 4, qrY - 4, qrSize + 8, qrSize + 8);
+      ctx.fillRect(qrX - 4, extrasY, qrSize + 8, qrSize + 8);
       ctx.strokeStyle = palette.border;
       ctx.lineWidth = 1.5;
-      ctx.strokeRect(qrX - 4, qrY - 4, qrSize + 8, qrSize + 8);
-      ctx.drawImage(stripQrImg, qrX, qrY, qrSize, qrSize);
-
-      let textStartX = stripX + padX;
-      let maxTextW = slotW - qrSize - 28;
-      if (eventLogoImg) {
-        const logoW = drawLogoContain(ctx, eventLogoImg, textStartX, footerTop + 10, 74, 68, 'left');
-        textStartX += logoW + 18;
-        maxTextW -= logoW + 18;
-      }
-
-      ctx.fillStyle = palette.text;
-      ctx.textAlign = 'left';
-      ctx.font = '700 29px "Fraunces", Georgia, serif';
-      ctx.fillText(headlineLine, textStartX, footerTop + 38, Math.max(80, maxTextW));
-
-      ctx.fillStyle = palette.sub;
-      ctx.font = '500 16px "JetBrains Mono", monospace';
-      ctx.fillText(subLine, textStartX, footerTop + 72, Math.max(80, maxTextW));
-    } else {
-      if (eventLogoImg) {
-        drawLogoContain(ctx, eventLogoImg, stripX + padX, footerTop + 8, 72, 68, 'left');
-      }
-      ctx.fillStyle = palette.text;
-      ctx.textAlign = 'center';
-      ctx.font = '700 31px "Fraunces", Georgia, serif';
-      ctx.fillText(headlineLine, stripX + 450, footerTop + 36, slotW - (eventLogoImg ? 150 : 0));
-
-      ctx.fillStyle = palette.sub;
-      ctx.font = '500 17px "JetBrains Mono", monospace';
-      ctx.fillText(subLine, stripX + 450, footerTop + 70, slotW - (eventLogoImg ? 150 : 0));
+      ctx.strokeRect(qrX - 4, extrasY, qrSize + 8, qrSize + 8);
+      ctx.drawImage(qrImg, qrX, extrasY + 4, qrSize, qrSize);
+    } else if (qrImg) {
+      const qrSize = 86;
+      const qrX = Math.round(centerX - qrSize / 2);
+      ctx.fillStyle = palette.qrBg;
+      ctx.fillRect(qrX - 4, extrasY, qrSize + 8, qrSize + 8);
+      ctx.strokeStyle = palette.border;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(qrX - 4, extrasY, qrSize + 8, qrSize + 8);
+      ctx.drawImage(qrImg, qrX, extrasY + 4, qrSize, qrSize);
+    } else if (eventLogoImg) {
+      drawLogoContain(ctx, eventLogoImg, centerX - 48, extrasY + 2, 96, 84, 'center');
     }
   }
 
   return canvas.toDataURL('image/png');
 }
 
-async function composeNewspaper(opts: ComposeOptions): Promise<string> {
-  const W = opts.newspaperSize === '6x8' ? 1800 : 1500;
-  const H = opts.newspaperSize === '6x8' ? 2400 : 2100;
+export function printImageDirectly(
+  imageSrc: string,
+  paperSize: '4x6' | 'a4' = '4x6',
+  copies = 1
+): void {
+  const safeCopies = Math.max(1, Math.min(6, Math.round(copies) || 1));
+  const isA4 = paperSize === 'a4';
+  const pageCss = isA4
+    ? '@page { size: A4 portrait; margin: 6mm; }'
+    : '@page { size: 4in 6in; margin: 0; }';
+
+  try {
+    let printFrame = document.getElementById('cm-print-frame') as HTMLIFrameElement | null;
+    if (!printFrame) {
+      printFrame = document.createElement('iframe');
+      printFrame.id = 'cm-print-frame';
+      printFrame.style.cssText =
+        'position:fixed;right:0;bottom:0;width:1px;height:1px;opacity:0.01;pointer-events:none;border:none;';
+      document.body.appendChild(printFrame);
+    }
+
+    const frameDoc = printFrame.contentDocument || printFrame.contentWindow?.document;
+    if (frameDoc) {
+      frameDoc.open();
+      frameDoc.write(`<!DOCTYPE html>
+<html>
+  <head>
+    <title>Click Madi Photo Print</title>
+    <style>
+      ${pageCss}
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #ffffff;
+      }
+      .sheet {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        object-fit: contain;
+        page-break-inside: avoid;
+        break-inside: avoid;
+        page-break-after: always;
+        break-after: page;
+      }
+      .sheet:last-child {
+        page-break-after: auto;
+        break-after: auto;
+      }
+    </style>
+  </head>
+  <body>
+    ${Array.from({ length: safeCopies })
+      .map(
+        (_, i) =>
+          `<img src="${imageSrc}" alt="Print Sheet ${i + 1}" class="sheet" />`
+      )
+      .join('')}
+  </body>
+</html>`);
+      frameDoc.close();
+
+      const trigger = () => {
+        try {
+          printFrame?.contentWindow?.focus();
+          printFrame?.contentWindow?.print();
+        } catch {
+          window.print();
+        }
+      };
+
+      if (imageSrc.startsWith('data:')) {
+        setTimeout(trigger, 40);
+      } else {
+        const img = frameDoc.querySelector('img');
+        if (img && !img.complete) {
+          img.onload = () => setTimeout(trigger, 40);
+          img.onerror = () => window.print();
+        } else {
+          setTimeout(trigger, 40);
+        }
+      }
+      return;
+    }
+  } catch (err) {
+    console.warn('Iframe print failed, falling back to window.print():', err);
+  }
+
+  window.print();
+}
+
+
+interface SharedLayoutAssets {
+  palette: (typeof STRIP_THEMES)[StripTheme];
+  processedFrames: HTMLCanvasElement[];
+  qrImg: HTMLImageElement | null;
+  eventLogoImg: HTMLImageElement | null;
+  dateStr: string;
+  zoom: number;
+  customCaption: string;
+}
+
+async function prepareLayoutAssets(opts: ComposeOptions): Promise<SharedLayoutAssets> {
+  const palette = STRIP_THEMES[opts.stripTheme || 'cream'] || STRIP_THEMES.cream;
+  const safePoses = opts.poses.length > 0 ? opts.poses : [];
+  const processedFrames = await Promise.all(
+    safePoses.map((pose) => process(pose, opts.style, opts.edits))
+  );
+
+  let qrImg: HTMLImageElement | null = null;
+  if (opts.galleryUrl) {
+    try {
+      const qrDataUrl = await QRCode.toDataURL(opts.galleryUrl, {
+        margin: 1,
+        width: 140,
+        color: { dark: palette.qrInk, light: palette.qrBg },
+      });
+      qrImg = await loadImage(qrDataUrl);
+    } catch {
+      qrImg = null;
+    }
+  }
+
+  let eventLogoImg: HTMLImageElement | null = null;
+  if (opts.eventLogoUrl) {
+    try {
+      eventLogoImg = await loadImage(opts.eventLogoUrl);
+    } catch {
+      eventLogoImg = null;
+    }
+  }
+
+  const dateStr = new Date().toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+
+  return {
+    palette,
+    processedFrames,
+    qrImg,
+    eventLogoImg,
+    dateStr,
+    zoom: opts.edits?.zoom ?? 1,
+    customCaption: opts.edits?.caption?.trim() || '',
+  };
+}
+
+function drawFooterBar(
+  ctx: CanvasRenderingContext2D,
+  opts: ComposeOptions,
+  assets: SharedLayoutAssets,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  qrSize = 90
+): void {
+  const { palette, qrImg, eventLogoImg, dateStr, customCaption } = assets;
+  const headlineLine = (customCaption || opts.brandFooter).toUpperCase();
+  const subLine = customCaption
+    ? `${opts.brandFooter.toUpperCase()}  ·  ${dateStr}`
+    : `${dateStr}  ·  ${opts.brandName.toUpperCase()}`;
+
+  let leftX = x;
+  let maxTextW = w;
+
+  if (qrImg) {
+    const qrX = x + w - qrSize;
+    const qrY = y + Math.round((h - qrSize) / 2);
+    ctx.fillStyle = palette.qrBg;
+    ctx.fillRect(qrX - 4, qrY - 4, qrSize + 8, qrSize + 8);
+    ctx.strokeStyle = palette.border;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(qrX - 4, qrY - 4, qrSize + 8, qrSize + 8);
+    ctx.drawImage(qrImg, qrX, qrY, qrSize, qrSize);
+    maxTextW -= qrSize + 28;
+  }
+
+  if (eventLogoImg) {
+    const logoMaxH = Math.min(78, h - 18);
+    const logoW = drawLogoContain(
+      ctx,
+      eventLogoImg,
+      leftX,
+      y + Math.round((h - logoMaxH) / 2),
+      96,
+      logoMaxH,
+      'left'
+    );
+    leftX += logoW + 22;
+    maxTextW -= logoW + 22;
+  }
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = palette.text;
+  ctx.font = '700 34px "Fraunces", Georgia, serif';
+  ctx.fillText(headlineLine, leftX, y + Math.round(h * 0.44), Math.max(100, maxTextW));
+
+  ctx.fillStyle = palette.sub;
+  ctx.font = '500 18px "JetBrains Mono", monospace';
+  ctx.fillText(subLine, leftX, y + Math.round(h * 0.74), Math.max(100, maxTextW));
+}
+
+async function composeGrid2x2(opts: ComposeOptions): Promise<string> {
+  // Exact 4x6 portrait (300 DPI)
+  const W = 1200;
+  const H = 1800;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  const assets = await prepareLayoutAssets(opts);
+  const { palette, processedFrames, zoom } = assets;
+
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, W, H);
+  drawFrameBorder(
+    ctx,
+    22,
+    22,
+    W - 44,
+    H - 44,
+    opts.stripTheme || 'cream',
+    palette,
+    opts.edits?.borderStyle || 'double'
+  );
+
+  const padX = 56;
+  const topPad = 92;
+  const footerH = 220;
+  const gap = 28;
+  const gridW = W - padX * 2;
+  const cellW = Math.floor((gridW - gap) / 2); // 530 px
+  const cellH = Math.floor((H - topPad - footerH - gap - 36) / 2); // ~712 px (flattering portrait 3:4)
+
+  // Minimal editorial top header
+  ctx.fillStyle = palette.sub;
+  ctx.textAlign = 'center';
+  ctx.font = '600 20px "JetBrains Mono", monospace';
+  ctx.fillText(`${opts.brandName.toUpperCase()}  ·  4×6 EDITION`, W / 2, 56);
+
+  for (let i = 0; i < 4; i++) {
+    const col = i % 2;
+    const row = Math.floor(i / 2);
+    const x = padX + col * (cellW + gap);
+    const y = topPad + row * (cellH + gap);
+
+    ctx.fillStyle = palette.slotBg;
+    ctx.fillRect(x, y, cellW, cellH);
+
+    if (processedFrames.length > 0) {
+      const frame = processedFrames[i % processedFrames.length];
+      drawCover(ctx, frame, x, y, cellW, cellH, zoom);
+    }
+
+    if (i === 1) {
+      drawStickersInRect(ctx, opts.edits?.stickers, x, y, cellW, cellH);
+    }
+
+    ctx.strokeStyle =
+      (opts.edits?.borderStyle || 'double') === 'none'
+        ? palette.border
+        : getFrameInk(opts.stripTheme || 'cream', palette);
+    ctx.lineWidth = (opts.edits?.borderStyle || 'double') === 'none' ? 2.5 : 3;
+    ctx.strokeRect(x, y, cellW, cellH);
+  }
+
+  ctx.strokeStyle = palette.cut;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(padX, H - footerH - 10);
+  ctx.lineTo(W - padX, H - footerH - 10);
+  ctx.stroke();
+
+  drawFooterBar(ctx, opts, assets, padX, H - footerH + 14, gridW, footerH - 44, 114);
+  return canvas.toDataURL('image/png');
+}
+
+async function composeHeroPlusStrip(opts: ComposeOptions): Promise<string> {
+  // Exact 4x6 portrait (300 DPI): big hero frame on top + 2 side-by-side mini portraits below
+  const W = 1200;
+  const H = 1800;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  const assets = await prepareLayoutAssets(opts);
+  const { palette, processedFrames, zoom } = assets;
+
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, W, H);
+  drawFrameBorder(
+    ctx,
+    22,
+    22,
+    W - 44,
+    H - 44,
+    opts.stripTheme || 'cream',
+    palette,
+    opts.edits?.borderStyle || 'double'
+  );
+
+  const padX = 56;
+  const topPad = 60;
+  const footerH = 220;
+  const gap = 28;
+  const contentW = W - padX * 2; // 1088 px
+  const heroH = 850; // 1088 / 850 = 1.28:1 (near 4:3 natural frame!)
+  const miniW = Math.floor((contentW - gap) / 2); // 530 px
+  const miniH = H - topPad - heroH - gap - footerH - 26; // ~616 px
+
+  // Top hero portrait
+  ctx.fillStyle = palette.slotBg;
+  ctx.fillRect(padX, topPad, contentW, heroH);
+  if (processedFrames.length > 0) {
+    drawCover(ctx, processedFrames[0], padX, topPad, contentW, heroH, zoom);
+  }
+  drawStickersInRect(ctx, opts.edits?.stickers, padX, topPad, contentW, heroH);
+  ctx.strokeStyle = palette.border;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(padX, topPad, contentW, heroH);
+
+  // Bottom side-by-side mini frames
+  for (let c = 0; c < 2; c++) {
+    const mx = padX + c * (miniW + gap);
+    const my = topPad + heroH + gap;
+    ctx.fillStyle = palette.slotBg;
+    ctx.fillRect(mx, my, miniW, miniH);
+    if (processedFrames.length > 0) {
+      const idx = Math.min(processedFrames.length - 1, (c + 1) % processedFrames.length);
+      drawCover(ctx, processedFrames[idx], mx, my, miniW, miniH, zoom);
+    }
+    ctx.strokeStyle = palette.border;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(mx, my, miniW, miniH);
+  }
+
+  ctx.strokeStyle = palette.cut;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(padX, H - footerH - 10);
+  ctx.lineTo(W - padX, H - footerH - 10);
+  ctx.stroke();
+
+  drawFooterBar(ctx, opts, assets, padX, H - footerH + 14, contentW, footerH - 44, 114);
+  return canvas.toDataURL('image/png');
+}
+
+async function composePolaroidCollage(opts: ComposeOptions): Promise<string> {
+  // Exact 4x6 portrait (300 DPI): three staggered instant-film Polaroids vertically
+  const W = 1200;
+  const H = 1800;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  const assets = await prepareLayoutAssets(opts);
+  const { palette, processedFrames, zoom, dateStr, customCaption } = assets;
+
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  drawFrameBorder(
+    ctx,
+    24,
+    24,
+    W - 48,
+    H - 48,
+    opts.stripTheme || 'cream',
+    palette,
+    opts.edits?.borderStyle || 'double'
+  );
+
+  const cards = [
+    { cx: 430, cy: 365, angle: -0.06, poseIdx: 0, label: '01' },
+    { cx: 775, cy: 825, angle: 0.055, poseIdx: 1, label: '02' },
+    { cx: 445, cy: 1275, angle: -0.035, poseIdx: 2, label: '03' },
+  ];
+
+  const cardW = 540;
+  const cardH = 560;
+  const borderSide = 28;
+  const borderTop = 28;
+  const chinH = 98;
+  const photoW = cardW - borderSide * 2;
+  const photoH = cardH - borderTop - chinH;
+
+  for (const card of cards) {
+    ctx.save();
+    ctx.translate(card.cx, card.cy);
+    ctx.rotate(card.angle);
+
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.28)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 16;
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(-cardW / 2, -cardH / 2, cardW, cardH);
+
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+
+    ctx.strokeStyle = 'rgba(24,22,20,0.12)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(-cardW / 2, -cardH / 2, cardW, cardH);
+
+    const px = -cardW / 2 + borderSide;
+    const py = -cardH / 2 + borderTop;
+    ctx.fillStyle = '#ECE7DF';
+    ctx.fillRect(px, py, photoW, photoH);
+
+    if (processedFrames.length > 0) {
+      const frame = processedFrames[card.poseIdx % processedFrames.length];
+      drawCover(ctx, frame, px, py, photoW, photoH, zoom);
+    }
+
+    if (card.poseIdx === 0) {
+      drawStickersInRect(ctx, opts.edits?.stickers, px, py, photoW, photoH);
+    }
+
+    ctx.textAlign = 'center';
+    if (card.poseIdx === 2) {
+      ctx.fillStyle = '#2A2622';
+      ctx.font = 'italic 600 26px "Fraunces", Georgia, serif';
+      ctx.fillText(customCaption || opts.brandName, 0, cardH / 2 - 42, cardW - 60);
+    } else {
+      ctx.fillStyle = '#787066';
+      ctx.font = '500 17px "JetBrains Mono", monospace';
+      ctx.fillText(`POSE ${card.label}  ·  ${dateStr}`, 0, cardH / 2 - 42, cardW - 60);
+    }
+
+    ctx.restore();
+  }
+
+  drawFooterBar(ctx, opts, assets, 56, H - 196, W - 112, 150, 108);
+  return canvas.toDataURL('image/png');
+}
+
+async function composeFilmContact(opts: ComposeOptions): Promise<string> {
+  // Exact 4x6 portrait (300 DPI): vertical 35mm cinema filmstrip with side sprockets
+  const W = 1200;
+  const H = 1800;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  const assets = await prepareLayoutAssets(opts);
+  const { palette, processedFrames, zoom } = assets;
+
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, W, H);
+  drawFrameBorder(
+    ctx,
+    22,
+    22,
+    W - 44,
+    H - 44,
+    opts.stripTheme || 'cream',
+    palette,
+    opts.edits?.borderStyle || 'double'
+  );
+
+  // Vertical dark cinema film band
+  const bandX = 110;
+  const bandW = W - bandX * 2; // 980 px
+  const bandY = 44;
+  const bandH = 1528;
+  ctx.fillStyle = '#11100E';
+  ctx.fillRect(bandX, bandY, bandW, bandH);
+
+  // Left & right sprocket holes running top-to-bottom
+  const holeW = 44;
+  const holeH = 54;
+  const holeRadius = 10;
+  const holePitch = 86;
+  ctx.fillStyle = '#FAF8F4';
+  const drawRoundRect = (rx: number, ry: number, rw: number, rh: number, r: number) => {
+    ctx.beginPath();
+    ctx.moveTo(rx + r, ry);
+    ctx.arcTo(rx + rw, ry, rx + rw, ry + rh, r);
+    ctx.arcTo(rx + rw, ry + rh, rx, ry + rh, r);
+    ctx.arcTo(rx, ry + rh, rx, ry, r);
+    ctx.arcTo(rx, ry, rx + rw, ry, r);
+    ctx.closePath();
+    ctx.fill();
+  };
+  for (let hy = bandY + 30; hy < bandY + bandH - 40; hy += holePitch) {
+    drawRoundRect(bandX + 26, hy, holeW, holeH, holeRadius);
+    drawRoundRect(bandX + bandW - 26 - holeW, hy, holeW, holeH, holeRadius);
+  }
+
+  // Subtle film edge amber stamp at top
+  ctx.fillStyle = '#D99B38';
+  ctx.font = '600 17px "JetBrains Mono", monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('CLICK MADI 400TX', bandX + 108, bandY + 46);
+  ctx.textAlign = 'right';
+  ctx.fillText('35MM  ·  4×6', bandX + bandW - 108, bandY + 46);
+
+  // Three vertically stacked cinema frames (~1.54:1 classic 35mm frame proportion)
+  const frameW = 680;
+  const frameX = Math.round(bandX + (bandW - frameW) / 2);
+  const frameTop = bandY + 72;
+  const frameGap = 58;
+  const actualFrameH = Math.floor((bandH - 130 - frameGap * 2) / 3);
+
+  for (let i = 0; i < 3; i++) {
+    const fy = frameTop + i * (actualFrameH + frameGap);
+    ctx.fillStyle = '#1E1C19';
+    ctx.fillRect(frameX, fy, frameW, actualFrameH);
+
+    if (processedFrames.length > 0) {
+      drawCover(ctx, processedFrames[i % processedFrames.length], frameX, fy, frameW, actualFrameH, zoom);
+    }
+
+    if (i === 1) {
+      drawStickersInRect(ctx, opts.edits?.stickers, frameX, fy, frameW, actualFrameH);
+    }
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(frameX, fy, frameW, actualFrameH);
+
+    ctx.fillStyle = '#D99B38';
+    ctx.textAlign = 'center';
+    ctx.font = '600 18px "JetBrains Mono", monospace';
+    ctx.fillText(`▲ 0${i + 1}A`, frameX + frameW / 2, fy + actualFrameH + 34);
+  }
+
+  drawFooterBar(ctx, opts, assets, 64, bandY + bandH + 22, W - 128, H - (bandY + bandH) - 42, 108);
+  return canvas.toDataURL('image/png');
+}
+
+async function composeSingleFeature(opts: ComposeOptions): Promise<string> {
+  // Exact 4x6 portrait (300 DPI): gallery full-frame vertical postcard
+  const W = 1200;
+  const H = 1800;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+  const assets = await prepareLayoutAssets(opts);
+  const { palette, processedFrames, zoom } = assets;
+
+  ctx.fillStyle = palette.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const margin = 64;
+  const topPad = 70;
+  const footerH = 210;
+  const photoW = W - margin * 2;
+  const photoH = H - topPad - footerH - 28;
+
+  // Outer gallery frame border
+  drawFrameBorder(
+    ctx,
+    24,
+    24,
+    W - 48,
+    H - 48,
+    opts.stripTheme || 'cream',
+    palette,
+    opts.edits?.borderStyle || 'double'
+  );
+
+  ctx.fillStyle = palette.slotBg;
+  ctx.fillRect(margin, topPad, photoW, photoH);
+
+  if (processedFrames.length > 0) {
+    drawCover(ctx, processedFrames[0], margin, topPad, photoW, photoH, zoom);
+  }
+
+  drawStickersInRect(ctx, opts.edits?.stickers, margin, topPad, photoW, photoH);
+
+  ctx.strokeStyle = palette.border;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(margin, topPad, photoW, photoH);
+
+  drawFooterBar(ctx, opts, assets, margin, H - footerH + 14, photoW, footerH - 50, 114);
+  return canvas.toDataURL('image/png');
+}
+
+async function composeNewspaper(opts: ComposeOptions, force4x6 = false): Promise<string> {
+  const isExact4x6 = force4x6;
+  const W = isExact4x6 ? 1200 : opts.newspaperSize === '6x8' ? 1800 : 1500;
+  const H = isExact4x6 ? 1800 : opts.newspaperSize === '6x8' ? 2400 : 2100;
   const scale = W / 1500;
 
   const canvas = document.createElement('canvas');
@@ -588,7 +1206,7 @@ async function composeNewspaper(opts: ComposeOptions): Promise<string> {
   );
 
   const photoTop = headlineY + Math.round(74 * scale);
-  const photoH = Math.round(1080 * scale);
+  const photoH = isExact4x6 ? Math.round(1340 * scale) : Math.round(1080 * scale);
   ctx.fillStyle = '#D7CEBC';
   ctx.fillRect(margin, photoTop, contentW, photoH);
 

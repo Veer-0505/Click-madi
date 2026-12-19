@@ -1,0 +1,342 @@
+{
+  "entities": {
+    "BoothSettings": {
+      "title": "BoothSettings",
+      "description": "Non-secret authoritative cloud configuration for the photo booth, including the locked payment gateway mode.",
+      "type": "object",
+      "properties": {
+        "privateMode": {
+          "type": "boolean",
+          "description": "True when the booth runs in free private-event mode."
+        },
+        "paymentGateway": {
+          "type": "string",
+          "enum": ["mock", "upi_direct", "razorpay"],
+          "maxLength": 20,
+          "pattern": "^(mock|upi_direct|razorpay)$",
+          "description": "Active payment gateway mode locked by the admin."
+        },
+        "upiVpa": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Merchant UPI VPA for direct UPI QR mode."
+        },
+        "upiMerchantName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Merchant display name shown on UPI payments."
+        },
+        "priceNewspaper": {
+          "type": "number",
+          "description": "Price in INR for Newspaper print format."
+        },
+        "priceStrip6": {
+          "type": "number",
+          "description": "Price in INR for 6 strips."
+        },
+        "priceStrip12": {
+          "type": "number",
+          "description": "Price in INR for 12 strips."
+        },
+        "priceStrip18": {
+          "type": "number",
+          "description": "Price in INR for 18 strips."
+        },
+        "brandName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Studio brand title."
+        },
+        "brandFooter": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Printed footer label."
+        },
+        "stripTheme": {
+          "type": "string",
+          "enum": ["cream", "obsidian", "blush", "sage", "gold", "rose"],
+          "maxLength": 20,
+          "pattern": "^(cream|obsidian|blush|sage|gold|rose)$",
+          "description": "Default strip paper color theme."
+        },
+        "newspaperSize": {
+          "type": "string",
+          "enum": ["5x7", "6x8"],
+          "maxLength": 10,
+          "pattern": "^(5x7|6x8)$",
+          "description": "Newspaper print size."
+        },
+        "newspaperMasthead": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Newspaper masthead text."
+        },
+        "newspaperHeadline": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Newspaper headline text."
+        },
+        "newspaperSubheadline": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Newspaper subheadline text."
+        },
+        "printerProfile": {
+          "type": "string",
+          "enum": ["canon_selphy_cp1500", "system_default"],
+          "maxLength": 30,
+          "pattern": "^(canon_selphy_cp1500|system_default)$",
+          "description": "Printer profile selection."
+        },
+        "selphyPrinterIp": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Local Wi-Fi printer IP or IPP endpoint."
+        },
+        "poseCount": {
+          "type": "number",
+          "description": "Poses per session (1-8)."
+        },
+        "countdownSeconds": {
+          "type": "number",
+          "description": "Countdown seconds before capture (1-10)."
+        },
+        "idleSeconds": {
+          "type": "number",
+          "description": "Idle timeout seconds (10-120)."
+        },
+        "thanksSeconds": {
+          "type": "number",
+          "description": "Thank-you screen duration seconds (5-90)."
+        },
+        "paymentTimeoutSeconds": {
+          "type": "number",
+          "description": "Payment QR expiry seconds (30-600)."
+        },
+        "galleryRetentionHours": {
+          "type": "number",
+          "description": "Digital gallery retention hours (1-168)."
+        },
+        "lowPaperThreshold": {
+          "type": "number",
+          "description": "Low paper alert threshold (1-500)."
+        },
+        "gstPercent": {
+          "type": "number",
+          "description": "GST tax rate percentage (0-50)."
+        },
+        "gstin": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Optional GSTIN registration number."
+        },
+        "soundEnabled": {
+          "type": "boolean",
+          "description": "Enable kiosk sound effects."
+        },
+        "voicePromptsEnabled": {
+          "type": "boolean",
+          "description": "Enable voice prompts."
+        },
+        "autoPrintDialog": {
+          "type": "boolean",
+          "description": "Automatically open print dialog."
+        },
+        "studioFillLight": {
+          "type": "boolean",
+          "description": "Enable screen studio fill light."
+        },
+        "mirrorPreview": {
+          "type": "boolean",
+          "description": "Mirror live camera preview."
+        },
+        "simulatedCamera": {
+          "type": "boolean",
+          "description": "Use simulated camera mode."
+        },
+        "cameraFacing": {
+          "type": "string",
+          "enum": ["user", "environment"],
+          "maxLength": 20,
+          "pattern": "^(user|environment)$",
+          "description": "Camera facing mode."
+        },
+        "eventLogoEnabled": {
+          "type": "boolean",
+          "description": "Show custom event logo on prints."
+        },
+        "outOfService": {
+          "type": "boolean",
+          "description": "Booth out-of-service pause flag."
+        },
+        "outOfServiceMessage": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Message shown when booth is paused."
+        },
+        "kioskLocked": {
+          "type": "boolean",
+          "description": "Android kiosk lock flag."
+        },
+        "announcement": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional banner announcement text."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when settings document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest admin update."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the admin who made the latest update."
+        }
+      },
+      "required": [
+        "privateMode",
+        "paymentGateway",
+        "upiVpa",
+        "upiMerchantName",
+        "priceNewspaper",
+        "priceStrip6",
+        "priceStrip12",
+        "priceStrip18",
+        "brandName",
+        "brandFooter",
+        "stripTheme",
+        "newspaperSize",
+        "newspaperMasthead",
+        "newspaperHeadline",
+        "newspaperSubheadline",
+        "printerProfile",
+        "selphyPrinterIp",
+        "poseCount",
+        "countdownSeconds",
+        "idleSeconds",
+        "thanksSeconds",
+        "paymentTimeoutSeconds",
+        "galleryRetentionHours",
+        "lowPaperThreshold",
+        "gstPercent",
+        "gstin",
+        "soundEnabled",
+        "voicePromptsEnabled",
+        "autoPrintDialog",
+        "studioFillLight",
+        "mirrorPreview",
+        "simulatedCamera",
+        "cameraFacing",
+        "eventLogoEnabled",
+        "outOfService",
+        "outOfServiceMessage",
+        "kioskLocked",
+        "announcement",
+        "createdAt",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Trusted admin allowlist record granting access to booth settings and audit logs.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified email address of the admin user."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "PaymentAuditLog": {
+      "title": "PaymentAuditLog",
+      "description": "Immutable record created atomically whenever an admin changes the payment gateway mode.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent settings document ID (always booth)."
+        },
+        "previousGateway": {
+          "type": "string",
+          "enum": ["mock", "upi_direct", "razorpay"],
+          "maxLength": 20,
+          "pattern": "^(mock|upi_direct|razorpay)$",
+          "description": "Payment gateway mode before the change."
+        },
+        "nextGateway": {
+          "type": "string",
+          "enum": ["mock", "upi_direct", "razorpay"],
+          "maxLength": 20,
+          "pattern": "^(mock|upi_direct|razorpay)$",
+          "description": "Payment gateway mode after the change."
+        },
+        "changedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the admin who switched the gateway."
+        },
+        "changedByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified email address of the admin who switched the gateway."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the gateway change."
+        }
+      },
+      "required": [
+        "settingId",
+        "previousGateway",
+        "nextGateway",
+        "changedByUid",
+        "changedByEmail",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/BoothSettings" },
+      "description": "Single authoritative cloud settings document (/settings/booth) storing locked payment gateway and non-secret booth preferences."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Trusted admin allowlist managed exclusively by the bootstrapped admin email."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/PaymentAuditLog" },
+      "description": "Immutable payment gateway change audit log synced atomically with /settings/booth."
+    },
+    "/sessions/{sessionId}": {
+      "description": "Real-time photo booth sessions."
+    },
+    "/printJobs/{jobId}": {
+      "description": "Real-time printer queue and job records."
+    },
+    "/activity/{activityId}": {
+      "description": "Real-time activity and telemetry event logs."
+    }
+  }
+}

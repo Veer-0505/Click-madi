@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   Download,
+  LayoutGrid,
   Newspaper,
   Printer,
   QrCode,
@@ -15,14 +16,17 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_PHOTO_EDITS,
+  PRINT_LAYOUT_OPTIONS,
   type NewspaperSize,
   type PhotoEditAdjustments,
   type PhotoFilterPreset,
   type PriceConfig,
   type PrintFormat,
-  type PrinterProfile,
+  type PrintLayoutId,
+  type PrintPaperSize,
   type PublicKioskConfig,
   type StripQuantity,
+  type StripTheme,
 } from '../lib/kioskTypes';
 
 const SAMPLE_COLOR_URL = '/src/assets/images/studio_portrait_color_1797484515632.jpg';
@@ -35,8 +39,6 @@ interface AttractScreenProps {
 }
 
 export function AttractScreen({ config, onStart }: AttractScreenProps) {
-  const outOfPaper = config.mediaRemaining <= 0;
-
   return (
     <div className="flex flex-col lg:flex-row items-stretch justify-between min-h-full w-full p-6 sm:p-10 lg:px-14 gap-10 lg:gap-14">
       {/* Left: Editorial Studio Hero */}
@@ -55,7 +57,7 @@ export function AttractScreen({ config, onStart }: AttractScreenProps) {
           <div className="text-sm sm:text-base text-[#B8B1A3] tracking-wide">
             {config.privateMode ? 'Private Photo Studio' : 'Self-Serve Photo Booth'}
             <span className="mx-2 text-[#5B5245]" aria-hidden="true">·</span>
-            Canon SELPHY CP1500
+            Studio Strips &amp; Broadsheet
             <span className="mx-2 text-[#5B5245]" aria-hidden="true">·</span>
             Instant QR Save
           </div>
@@ -65,14 +67,14 @@ export function AttractScreen({ config, onStart }: AttractScreenProps) {
           </h1>
 
           <p className="text-lg sm:text-2xl text-[#C8C0B2] max-w-xl leading-relaxed">
-            Step into the spotlight for studio photo strips or a front-page broadsheet portrait — edited in seconds, printed live, and saved straight to your phone.
+            Step into the spotlight for studio photo strips or a front-page broadsheet portrait — edited in seconds and saved straight to your phone.
           </p>
 
           {/* 4-Step Tactile Studio Process */}
           <div className="pt-2 border-t border-[#27231C] grid grid-cols-2 sm:grid-cols-4 gap-4 max-w-xl text-sm">
             <div>
               <div className="font-mono text-xs text-amber-400">01</div>
-              <div className="font-semibold text-[#F5F2EB] mt-0.5">Choose Print</div>
+              <div className="font-semibold text-[#F5F2EB] mt-0.5">Choose Style</div>
             </div>
             <div>
               <div className="font-mono text-xs text-amber-400">02</div>
@@ -84,31 +86,22 @@ export function AttractScreen({ config, onStart }: AttractScreenProps) {
             </div>
             <div>
               <div className="font-mono text-xs text-amber-400">04</div>
-              <div className="font-semibold text-[#F5F2EB] mt-0.5">Print & Scan QR</div>
+              <div className="font-semibold text-[#F5F2EB] mt-0.5">Print &amp; Scan QR</div>
             </div>
           </div>
         </div>
 
         <div className="space-y-5">
-          {outOfPaper ? (
-            <div className="p-6 rounded-2xl bg-red-950/50 border border-red-800/80 text-red-100 max-w-lg">
-              <div className="text-2xl font-bold mb-1">Media Roll Empty</div>
-              <div className="text-base sm:text-lg text-red-200">
-                Reload print paper and reset the counter in Operator Settings.
-              </div>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={onStart}
-              className="group w-full sm:w-auto min-w-[320px] min-h-[86px] px-10 py-5 rounded-2xl bg-amber-400 hover:bg-amber-300 active:scale-[0.985] text-[#141311] text-2xl sm:text-3xl font-extrabold tracking-tight flex items-center justify-center gap-4 shadow-[0_18px_50px_rgba(245,158,11,0.22)] transition-all duration-150"
-            >
-              <span className="w-11 h-11 rounded-xl bg-[#141311]/12 flex items-center justify-center transition-transform duration-150 group-hover:scale-105">
-                <Camera className="w-7 h-7" />
-              </span>
-              <span>Start Photo Session</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onStart}
+            className="group w-full sm:w-auto min-w-[320px] min-h-[86px] px-10 py-5 rounded-2xl bg-amber-400 hover:bg-amber-300 active:scale-[0.985] text-[#141311] text-2xl sm:text-3xl font-extrabold tracking-tight flex items-center justify-center gap-4 shadow-[0_18px_50px_rgba(245,158,11,0.22)] transition-all duration-150"
+          >
+            <span className="w-11 h-11 rounded-xl bg-[#141311]/12 flex items-center justify-center transition-transform duration-150 group-hover:scale-105">
+              <Camera className="w-7 h-7" />
+            </span>
+            <span>Start Photo Session</span>
+          </button>
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm sm:text-base text-[#9D9587]">
             <span>{config.poseCount} Poses for Strips</span>
@@ -241,7 +234,7 @@ export function FormatScreen({
         </button>
         <div className="text-right">
           <h2 className="font-display text-2xl sm:text-4xl font-bold text-balance">
-            Choose Print Format
+            Choose Photo Format
           </h2>
           <p className="text-sm sm:text-base text-[#9D9587] hidden sm:block">
             Tap an edition below to begin
@@ -285,13 +278,13 @@ export function FormatScreen({
 
             <div className="space-y-2">
               <div className="text-sm sm:text-base text-amber-400 font-semibold">
-                {poseCount} Poses · 4×6 Dual Sheet
+                {poseCount} Poses · 4×6 Dual Strip
               </div>
               <h3 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F2EB]">
                 Photo Strips
               </h3>
               <p className="text-base sm:text-lg text-[#B8B1A3] leading-relaxed">
-                Two matching 3-photo vertical strips side by side on one 4×6 sheet. Choose 1, 2, or 3 sheets plus live filters.
+                Two matching 3-photo vertical strips side by side with live filters, custom frames, and instant QR download.
               </p>
             </div>
           </div>
@@ -306,7 +299,7 @@ export function FormatScreen({
           </div>
         </button>
 
-        {/* Newspaper Print Card */}
+        {/* Newspaper Edition Card */}
         <button
           type="button"
           disabled={isBusy}
@@ -345,10 +338,10 @@ export function FormatScreen({
                 <span>1 Hero Portrait · {newspaperSize} Broadsheet</span>
               </div>
               <h3 className="font-display text-3xl sm:text-4xl font-bold text-[#F5F2EB]">
-                Newspaper Print
+                Newspaper Edition
               </h3>
               <p className="text-base sm:text-lg text-[#B8B1A3] leading-relaxed">
-                Sepia front-page portrait with masthead, headline, editorial columns, and printed QR archive code.
+                Sepia front-page portrait with masthead, headline, editorial columns, and QR archive code.
               </p>
             </div>
           </div>
@@ -408,9 +401,9 @@ export function QuantityScreen({
           <span>Back</span>
         </button>
         <div className="text-right">
-          <h2 className="font-display text-2xl sm:text-4xl font-bold">Select Print Quantity</h2>
+          <h2 className="font-display text-2xl sm:text-4xl font-bold">Select Photo Pack</h2>
           <p className="text-sm sm:text-base text-[#9D9587] hidden sm:block">
-            Every 4×6 sheet yields 2 matching strips
+            Pick your digital studio pack &amp; continue to QR download
           </p>
         </div>
       </div>
@@ -820,7 +813,7 @@ const FILTER_PRESETS: {
 }[] = [
   { id: 'original', label: 'Natural', swatchClass: 'from-amber-200 via-stone-300 to-stone-500' },
   { id: 'bw', label: 'Classic B&W', swatchClass: 'from-white via-neutral-400 to-neutral-900' },
-  { id: 'noir', label: 'Noir B&W', swatchClass: 'from-neutral-200 via-neutral-700 to-black' },
+  { id: 'noir', label: 'High-Contrast B&W', swatchClass: 'from-neutral-200 via-neutral-700 to-black' },
   { id: 'sepia', label: 'Vintage Sepia', swatchClass: 'from-amber-100 via-amber-700 to-stone-900' },
   { id: 'warm', label: 'Golden Warm', swatchClass: 'from-yellow-200 via-orange-400 to-amber-800' },
   { id: 'cool', label: 'Nordic Cool', swatchClass: 'from-sky-100 via-cyan-400 to-slate-800' },
@@ -834,12 +827,137 @@ interface PreviewScreenProps {
   composing?: boolean;
   retakeUsed: boolean;
   format: PrintFormat;
-  sheetsCount: number;
+  sheetsCount?: number;
+  autoPrintEnabled?: boolean;
+  paperSize?: PrintPaperSize;
+  printNotice?: string | null;
   edits: PhotoEditAdjustments;
-  printerProfile?: PrinterProfile;
+  selectedLayout: PrintLayoutId;
+  selectedTheme: StripTheme;
+  onSelectLayout: (layout: PrintLayoutId) => void;
+  onSelectTheme: (theme: StripTheme) => void;
   onChangeEdits: (next: PhotoEditAdjustments) => void;
-  onPrint: () => void;
+  onChangePaperSize?: (size: PrintPaperSize) => void;
+  onSaveAndShare: () => void;
   onRetake: () => void;
+}
+
+const PAPER_THEME_SWATCHES: { id: StripTheme; label: string; color: string; ring: string }[] = [
+  { id: 'cream', label: 'Cream', color: '#FAF8F4', ring: '#DDD7CC' },
+  { id: 'obsidian', label: 'Obsidian', color: '#141311', ring: '#4B443A' },
+  { id: 'blush', label: 'Blush', color: '#F5EBE6', ring: '#DCCAC2' },
+  { id: 'sage', label: 'Sage', color: '#EAEFE9', ring: '#C2D1BF' },
+  { id: 'gold', label: 'Gold', color: '#FAF3E0', ring: '#C5A059' },
+  { id: 'rose', label: 'Rose', color: '#F8EBEE', ring: '#DCBAC4' },
+];
+
+function LayoutWireframe({ id, active }: { id: PrintLayoutId; active: boolean }) {
+  const frameTone = active ? 'bg-amber-400/75' : 'bg-[#6F685B]';
+  const cardBg = active ? 'bg-[#F5F2EB]/95 border-amber-400' : 'bg-[#EAE4D9]/85 border-[#5B5449]';
+
+  if (id === 'classic_strips') {
+    return (
+      <div className={`w-7 h-10 rounded-[3px] border p-[2px] flex gap-[2px] shrink-0 ${cardBg}`}>
+        <div className="flex-1 flex flex-col gap-[1.5px]">
+          <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          <div className="h-[3px] w-full bg-[#8C8272]/45" />
+        </div>
+        <div className="w-[1px] border-l border-dashed border-[#8C8272]" />
+        <div className="flex-1 flex flex-col gap-[1.5px]">
+          <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          <div className="h-[3px] w-full bg-[#8C8272]/45" />
+        </div>
+      </div>
+    );
+  }
+  if (id === 'grid_2x2') {
+    return (
+      <div className={`w-7 h-10 rounded-[3px] border p-[2px] flex flex-col gap-[2px] shrink-0 ${cardBg}`}>
+        <div className="flex-1 grid grid-cols-2 grid-rows-2 gap-[1.5px]">
+          <div className={`rounded-[0.5px] ${frameTone}`} />
+          <div className={`rounded-[0.5px] ${frameTone}`} />
+          <div className={`rounded-[0.5px] ${frameTone}`} />
+          <div className={`rounded-[0.5px] ${frameTone}`} />
+        </div>
+        <div className="h-[3px] w-2/3 rounded-full bg-[#8C8272]/60" />
+      </div>
+    );
+  }
+  if (id === 'hero_plus_strip') {
+    return (
+      <div className={`w-7 h-10 rounded-[3px] border p-[2px] flex flex-col gap-[2px] shrink-0 ${cardBg}`}>
+        <div className={`h-[52%] rounded-[0.5px] ${frameTone}`} />
+        <div className="flex-1 grid grid-cols-2 gap-[1.5px]">
+          <div className={`rounded-[0.5px] ${frameTone}`} />
+          <div className={`rounded-[0.5px] ${frameTone}`} />
+        </div>
+        <div className="h-[2.5px] w-1/2 rounded-full bg-[#8C8272]/60" />
+      </div>
+    );
+  }
+  if (id === 'polaroid_collage') {
+    return (
+      <div className={`w-7 h-10 rounded-[3px] border relative overflow-hidden shrink-0 ${cardBg}`}>
+        <div className="absolute left-[2px] top-[3px] w-[14px] h-[14px] bg-white border border-black/20 -rotate-6 p-[1px]">
+          <div className={`w-full h-[9px] ${frameTone}`} />
+        </div>
+        <div className="absolute right-[2px] top-[12px] w-[14px] h-[14px] bg-white border border-black/20 rotate-6 p-[1px]">
+          <div className={`w-full h-[9px] ${frameTone}`} />
+        </div>
+        <div className="absolute left-[2px] bottom-[4px] w-[14px] h-[14px] bg-white border border-black/20 -rotate-3 p-[1px]">
+          <div className={`w-full h-[9px] ${frameTone}`} />
+        </div>
+      </div>
+    );
+  }
+  if (id === 'film_contact') {
+    return (
+      <div className={`w-7 h-10 rounded-[3px] border px-[2px] py-[1px] flex justify-center shrink-0 ${cardBg}`}>
+        <div className="w-5 h-full bg-[#191714] px-[1.5px] py-[2px] flex gap-[1.5px]">
+          <div className="flex flex-col justify-between py-[1px]">
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+          </div>
+          <div className="flex-1 flex flex-col gap-[2px]">
+            <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+            <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+            <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+          </div>
+          <div className="flex flex-col justify-between py-[1px]">
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+            <span className="w-[1.5px] h-[2px] bg-[#FAF8F4]" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (id === 'single_feature') {
+    return (
+      <div className={`w-7 h-10 rounded-[3px] border p-[2px] flex flex-col gap-[2px] shrink-0 ${cardBg}`}>
+        <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+        <div className="h-[3px] w-full rounded-full bg-[#8C8272]/60" />
+      </div>
+    );
+  }
+  // newspaper_4x6
+  return (
+    <div className="w-7 h-10 rounded-[3px] border border-[#8D8169] bg-[#EDE6D6] p-[2px] flex flex-col gap-[1.5px] shrink-0">
+      <div className="h-[2.5px] w-full bg-[#24201A]/80" />
+      <div className={`flex-1 rounded-[0.5px] ${frameTone}`} />
+      <div className="grid grid-cols-2 gap-[1.5px]">
+        <div className="h-[3px] bg-[#4A4236]/55" />
+        <div className="h-[3px] bg-[#4A4236]/55" />
+      </div>
+    </div>
+  );
 }
 
 const STICKER_PALETTE: { symbol: string; label: string; x: number; y: number }[] = [
@@ -859,16 +977,23 @@ export function PreviewScreen({
   composing = false,
   retakeUsed,
   format,
-  sheetsCount,
+  sheetsCount = 1,
+  autoPrintEnabled = true,
+  paperSize = '4x6',
+  printNotice,
   edits,
-  printerProfile = 'canon_selphy_cp1500',
+  selectedLayout,
+  selectedTheme,
+  onSelectLayout,
+  onSelectTheme,
   onChangeEdits,
-  onPrint,
+  onChangePaperSize,
+  onSaveAndShare,
   onRetake,
 }: PreviewScreenProps) {
-  const [editorTab, setEditorTab] = useState<'filters' | 'adjust' | 'fun'>('filters');
-  const isSelphy = printerProfile === 'canon_selphy_cp1500';
-  const defaultPreset: PhotoFilterPreset = format === 'newspaper' ? 'sepia' : 'original';
+  const [editorTab, setEditorTab] = useState<'layout' | 'filters' | 'adjust' | 'fun'>('layout');
+  const defaultPreset: PhotoFilterPreset =
+    selectedLayout === 'newspaper_4x6' || format === 'newspaper' ? 'sepia' : 'original';
 
   const stickers = edits.stickers || [];
   const hasCustomAdjustments =
@@ -919,7 +1044,7 @@ export function PreviewScreen({
         {previewDataUrl ? (
           <img
             src={previewDataUrl}
-            alt="Print Layout Preview"
+            alt="Photo Layout Preview"
             className={`max-h-[64vh] max-w-full object-contain rounded-lg shadow-[0_24px_60px_rgba(0,0,0,0.75)] transition-opacity duration-150 ${
               composing ? 'opacity-75' : 'opacity-100'
             }`}
@@ -930,8 +1055,12 @@ export function PreviewScreen({
             <p className="text-base text-[#B8B1A3]">{previewError}</p>
           </div>
         ) : (
-          <div className="text-xl sm:text-2xl text-[#B8B1A3]">Rendering Print Layout...</div>
+          <div className="text-xl sm:text-2xl text-[#B8B1A3]">Rendering Photo Layout...</div>
         )}
+
+        <div className="absolute top-4 right-10 px-2.5 py-1 rounded-md bg-black/75 border border-[#3A342B] text-[11px] font-mono text-amber-300">
+          4×6 Studio Edition · HD
+        </div>
 
         {composing && previewDataUrl && (
           <div className="absolute bottom-4 right-4 px-3 py-1.5 rounded-lg bg-black/85 border border-[#3A342B] text-xs font-mono text-amber-300">
@@ -940,60 +1069,183 @@ export function PreviewScreen({
         )}
       </div>
 
-      {/* Right: Photo Filter & Tone Editor + Print/Retake Actions */}
-      <div className="w-full lg:w-[420px] flex flex-col justify-between gap-5 shrink-0">
+      {/* Right: Layout Picker, Filters, Adjustments & Stickers + Save & QR/Retake */}
+      <div className="w-full lg:w-[430px] flex flex-col justify-between gap-5 shrink-0">
         <div className="space-y-4">
           <div className="space-y-1">
             <div className="text-sm sm:text-base text-amber-400 font-semibold">
-              {format === 'newspaper'
-                ? 'Newspaper Front Page'
-                : `4×6 Photo Strips · ${sheetsCount} ${sheetsCount === 1 ? 'Sheet' : 'Sheets'}`}
-              {isSelphy ? ' · Canon SELPHY CP1500' : ''}
+              {autoPrintEnabled
+                ? 'Windows Direct Print · Instant QR Download'
+                : 'Digital Studio Edition · Instant QR Download'}
             </div>
-            <h2 className="font-display text-3xl sm:text-4xl font-bold">Edit & Review</h2>
+            <h2 className="font-display text-3xl sm:text-4xl font-bold">Edit &amp; Review</h2>
           </div>
 
           {/* Segmented Editor Mode Switch */}
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#11100E] border border-[#2C2821]">
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#11100E] border border-[#2C2821]">
+            <button
+              type="button"
+              onClick={() => setEditorTab('layout')}
+              className={`min-h-[44px] rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
+                editorTab === 'layout'
+                  ? 'bg-amber-400 text-[#141311]'
+                  : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>Layout</span>
+            </button>
             <button
               type="button"
               onClick={() => setEditorTab('filters')}
-              className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
                 editorTab === 'filters'
                   ? 'bg-amber-400 text-[#141311]'
                   : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
               }`}
             >
-              <Sparkles className="w-4 h-4" />
+              <Sparkles className="w-3.5 h-3.5" />
               <span>Filters</span>
             </button>
             <button
               type="button"
               onClick={() => setEditorTab('adjust')}
-              className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
                 editorTab === 'adjust'
                   ? 'bg-amber-400 text-[#141311]'
                   : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
               }`}
             >
-              <SlidersHorizontal className="w-4 h-4" />
+              <SlidersHorizontal className="w-3.5 h-3.5" />
               <span>Adjust</span>
             </button>
             <button
               type="button"
               onClick={() => setEditorTab('fun')}
-              className={`min-h-[44px] rounded-lg text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              className={`min-h-[44px] rounded-lg text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
                 editorTab === 'fun'
                   ? 'bg-amber-400 text-[#141311]'
                   : 'text-[#B8B1A3] hover:text-[#F5F2EB]'
               }`}
             >
-              <SmilePlus className="w-4 h-4" />
+              <SmilePlus className="w-3.5 h-3.5" />
               <span>Stickers</span>
             </button>
           </div>
 
-          {/* Tab 1: 8 Color & B&W Presets */}
+          {/* Tab 1: Exact 4x6 Layouts & Paper Color Swatches */}
+          {editorTab === 'layout' && (
+            <div className="space-y-3.5">
+              <div className="grid grid-cols-2 gap-2">
+                {PRINT_LAYOUT_OPTIONS.map((item) => {
+                  const active = selectedLayout === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => onSelectLayout(item.id)}
+                      className={`min-h-[60px] px-2.5 py-2 rounded-xl border text-left flex items-center gap-2.5 transition-colors ${
+                        active
+                          ? 'border-amber-400 bg-[#27231C] text-[#F5F2EB]'
+                          : 'border-[#2E2A24] bg-[#191714] hover:bg-[#221F1A] text-[#C8C0B2]'
+                      }`}
+                    >
+                      <LayoutWireframe id={item.id} active={active} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-bold truncate">{item.label}</span>
+                          <span
+                            className={`text-[9px] font-mono px-1 py-0.5 rounded shrink-0 ${
+                              active
+                                ? 'bg-amber-400/20 text-amber-300'
+                                : 'bg-[#29251F] text-[#9D9587]'
+                            }`}
+                          >
+                            {item.sizeTag}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[#9D9587] truncate">{item.subtitle}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {selectedLayout !== 'newspaper_4x6' ? (
+                <div className="p-3 rounded-xl bg-[#191714] border border-[#2E2A24] space-y-2">
+                  <div className="text-[11px] font-semibold text-[#C8C0B2]">
+                    Frame Color
+                  </div>
+                  <div className="grid grid-cols-6 gap-2">
+                    {PAPER_THEME_SWATCHES.map((swatch) => {
+                      const active = selectedTheme === swatch.id;
+                      return (
+                        <button
+                          key={swatch.id}
+                          type="button"
+                          onClick={() => onSelectTheme(swatch.id)}
+                          className="flex flex-col items-center gap-1 group"
+                          title={swatch.label}
+                        >
+                          <span
+                            className={`w-8 h-8 rounded-full border-2 transition-transform ${
+                              active ? 'border-amber-400 scale-110 shadow-md' : 'border-white/20 group-hover:scale-105'
+                            }`}
+                            style={{ backgroundColor: swatch.color, boxShadow: active ? `0 0 0 2px ${swatch.ring}55` : undefined }}
+                          />
+                          <span
+                            className={`text-[10px] font-medium ${
+                              active ? 'text-amber-300' : 'text-[#9D9587]'
+                            }`}
+                          >
+                            {swatch.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="pt-2 border-t border-[#2E2A24] space-y-2">
+                    <div className="text-[11px] font-semibold text-[#C8C0B2]">
+                      Border Style
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {(
+                        [
+                          { id: 'classic', label: 'Classic' },
+                          { id: 'double', label: 'Double' },
+                          { id: 'bold', label: 'Bold' },
+                          { id: 'none', label: 'None' },
+                        ] as const
+                      ).map((b) => {
+                        const active = (edits.borderStyle || 'double') === b.id;
+                        return (
+                          <button
+                            key={b.id}
+                            type="button"
+                            onClick={() => onChangeEdits({ ...edits, borderStyle: b.id })}
+                            className={`min-h-[38px] rounded-lg border text-xs font-semibold transition-colors ${
+                              active
+                                ? 'border-amber-400 bg-amber-400/20 text-amber-300'
+                                : 'border-[#2E2A24] bg-[#12110F] text-[#B8B1A3] hover:text-[#F5F2EB]'
+                            }`}
+                          >
+                            {b.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-[#191714] border border-[#2E2A24] text-xs text-[#B8B1A3]">
+                  Newspaper broadsheet uses classic aged newsprint style at crisp 4×6 resolution (1200×1800 px).
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tab 2: 8 Color & B&W Presets */}
           {editorTab === 'filters' && (
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2.5">
               {FILTER_PRESETS.map((preset) => {
@@ -1120,7 +1372,7 @@ export function PreviewScreen({
             <div className="p-4 rounded-xl bg-[#191714] border border-[#2E2A24] space-y-4">
               <div className="space-y-1.5">
                 <label className="block text-xs sm:text-sm text-[#C8C0B2] font-medium">
-                  Custom Caption on Print
+                  Custom Caption on Photo
                 </label>
                 <input
                   type="text"
@@ -1181,17 +1433,60 @@ export function PreviewScreen({
           )}
         </div>
 
-        {/* Print & Retake CTA Stack */}
+        {/* Print Paper Size + Save & Print / Retake CTA Stack */}
         <div className="space-y-3">
+          {autoPrintEnabled && onChangePaperSize && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#191714] border border-[#2E2A24]">
+              <span className="text-xs font-semibold text-[#B8B1A3]">Printer Paper</span>
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    { id: '4x6', label: '4×6 Photo' },
+                    { id: 'a4', label: 'A4 Sheet' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onChangePaperSize(opt.id)}
+                    className={`min-h-[34px] px-3 rounded-lg text-xs font-bold border transition-colors ${
+                      paperSize === opt.id
+                        ? 'border-amber-400 bg-amber-400/20 text-amber-300'
+                        : 'border-[#2E2A24] bg-[#12110F] text-[#9D9587] hover:text-[#F5F2EB]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
             disabled={!previewDataUrl || composing}
-            onClick={onPrint}
+            onClick={onSaveAndShare}
             className="w-full min-h-[76px] px-6 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#141311] text-xl sm:text-2xl font-extrabold flex items-center justify-center gap-3 shadow-xl shadow-black/30 transition-colors"
           >
-            <Printer className="w-7 h-7 shrink-0" />
-            <span>{isSelphy ? 'Print on SELPHY CP1500' : 'Save & Print'}</span>
+            {autoPrintEnabled ? (
+              <Printer className="w-7 h-7 shrink-0" />
+            ) : (
+              <QrCode className="w-7 h-7 shrink-0" />
+            )}
+            <span>
+              {autoPrintEnabled
+                ? sheetsCount > 1
+                  ? `Save & Print (${sheetsCount})`
+                  : 'Save & Print'
+                : 'Save & Get QR'}
+            </span>
           </button>
+
+          {printNotice && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-amber-400/10 border border-amber-400/35 text-xs text-amber-200 text-center">
+              {printNotice}
+            </div>
+          )}
 
           {!retakeUsed ? (
             <button
@@ -1213,40 +1508,54 @@ export function PreviewScreen({
   );
 }
 
+interface PrintingScreenProps {
+  autoPrintEnabled?: boolean;
+  printNotice?: string | null;
+  onPrintAgain?: () => void;
+}
+
 export function PrintingScreen({
-  sheetsCount,
-  printerProfile = 'canon_selphy_cp1500',
-}: {
-  sheetsCount: number;
-  printerProfile?: PrinterProfile;
-}) {
-  const isSelphy = printerProfile === 'canon_selphy_cp1500';
+  autoPrintEnabled = true,
+  printNotice,
+  onPrintAgain,
+}: PrintingScreenProps) {
   return (
     <div className="flex flex-col items-center justify-center min-h-full w-full p-8 text-center gap-7">
-      {/* Animated SELPHY Print Slot & Emerging Sheet */}
-      <div className="relative w-52 flex flex-col items-center">
-        <div className="w-48 h-10 rounded-xl bg-[#1F1C18] border border-[#3A342B] flex items-center justify-between px-4 z-10 shadow-lg">
-          <span className="font-mono text-[10px] tracking-wider text-amber-400">
-            {isSelphy ? 'SELPHY CP1500' : 'PRINT STUDIO'}
-          </span>
-          <Printer className="w-4 h-4 text-[#D7D0C3]" />
-        </div>
-        <div className="w-40 h-2 overflow-hidden bg-[#0A0908] rounded-b-sm z-10" />
-        <div className="w-36 h-28 bg-[#FAF8F4] border border-[#DED5C6] rounded-b-md shadow-2xl p-2 flex flex-col gap-1.5 animate-sheet-feed">
-          <div className="flex-1 bg-[#26221C] rounded-sm" />
-          <div className="flex-1 bg-[#26221C] rounded-sm" />
-          <div className="h-1.5 w-14 mx-auto rounded-full bg-amber-500/70" />
-        </div>
+      <div className="w-24 h-24 rounded-3xl bg-amber-400/15 border border-amber-400/40 flex items-center justify-center text-amber-400 shadow-2xl">
+        {autoPrintEnabled ? (
+          <Printer className="w-12 h-12 animate-pulse" />
+        ) : (
+          <QrCode className="w-12 h-12 animate-pulse" />
+        )}
       </div>
 
       <div className="space-y-2">
         <h2 className="font-display text-4xl sm:text-5xl font-bold">
-          {isSelphy ? 'Printing on Canon SELPHY CP1500' : 'Finalizing Print'}
+          {autoPrintEnabled ? 'Printing Your Photos' : 'Saving Your Photos'}
         </h2>
         <p className="text-xl sm:text-2xl text-[#B8B1A3] max-w-lg mx-auto">
-          Sending {sheetsCount} {sheetsCount === 1 ? '4×6 sheet' : '4×6 sheets'} and generating your mobile download QR.
+          {autoPrintEnabled
+            ? 'Sending directly to your Windows printer and generating your mobile download QR.'
+            : 'Preparing your high-resolution photo strip and generating your mobile download QR.'}
         </p>
       </div>
+
+      {printNotice && (
+        <div className="max-w-md px-4 py-2.5 rounded-xl bg-amber-400/10 border border-amber-400/35 text-sm text-amber-200">
+          {printNotice}
+        </div>
+      )}
+
+      {autoPrintEnabled && onPrintAgain && (
+        <button
+          type="button"
+          onClick={onPrintAgain}
+          className="min-h-[54px] px-6 rounded-xl bg-[#26231E] hover:bg-[#322E27] border border-[#3A342B] text-[#F5F2EB] text-base font-bold flex items-center gap-2 transition-colors"
+        >
+          <Printer className="w-5 h-5 text-amber-400" />
+          <span>Send to Printer Again</span>
+        </button>
+      )}
     </div>
   );
 }
@@ -1259,8 +1568,8 @@ interface ThanksScreenProps {
   boomerangDataUrl?: string | null;
   secondsLeft: number;
   retentionHours: number;
-  printerProfile?: PrinterProfile;
-  onPrintNow: () => void;
+  printNotice?: string | null;
+  onPrintNow?: () => void;
   onDone: () => void;
 }
 
@@ -1272,17 +1581,16 @@ export function ThanksScreen({
   boomerangDataUrl = null,
   secondsLeft,
   retentionHours,
-  printerProfile = 'canon_selphy_cp1500',
+  printNotice,
   onPrintNow,
   onDone,
 }: ThanksScreenProps) {
-  const isSelphy = printerProfile === 'canon_selphy_cp1500';
   return (
     <div className="flex flex-col lg:flex-row items-center justify-between min-h-full w-full p-6 sm:p-10 gap-8 max-w-7xl mx-auto">
       <div className="flex-1 flex flex-col justify-center items-center lg:items-start text-center lg:text-left gap-5">
         <div className="flex items-center gap-2.5 text-emerald-400 text-lg font-semibold">
           <Check className="w-5 h-5" />
-          <span>Ready to Download</span>
+          <span>Ready to Print &amp; Download</span>
         </div>
 
         <h2 className="font-display text-3xl sm:text-5xl font-extrabold text-balance">
@@ -1294,7 +1602,7 @@ export function ThanksScreen({
             {qrDataUrl ? (
               <img
                 src={qrDataUrl}
-                alt="Scan to download printed and behind-the-scenes photos"
+                alt="Scan to download studio and behind-the-scenes photos"
                 className="w-44 h-44 sm:w-52 sm:h-52"
               />
             ) : (
@@ -1307,10 +1615,10 @@ export function ThanksScreen({
 
           <div className="space-y-3 text-left max-w-xs">
             <div className="text-xl font-bold text-[#F5F2EB]">
-              Printed Photo{btsPhotos.length > 0 ? ' + Behind-the-Scenes' : ''}
+              Studio Photo{btsPhotos.length > 0 ? ' + Behind-the-Scenes' : ''}
             </div>
             <p className="text-base text-[#B8B1A3] leading-relaxed">
-              Scan with your phone camera to download your printed photo
+              Scan with your phone camera to download your studio photo
               {btsPhotos.length > 0
                 ? ` and all ${btsPhotos.length} behind-the-scenes pose photos`
                 : ''}
@@ -1329,6 +1637,12 @@ export function ThanksScreen({
           </div>
         </div>
 
+        {printNotice && (
+          <div className="px-4 py-2.5 rounded-xl bg-amber-400/10 border border-amber-400/35 text-xs sm:text-sm text-amber-200 max-w-xl">
+            {printNotice}
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center gap-3.5 pt-2">
           <button
             type="button"
@@ -1337,18 +1651,20 @@ export function ThanksScreen({
           >
             Done
           </button>
-          <button
-            type="button"
-            onClick={onPrintNow}
-            className="min-h-[68px] px-7 rounded-xl bg-[#1D1A16] hover:bg-[#29241E] border border-[#3A342B] text-[#F5F2EB] text-lg font-bold flex items-center gap-2 transition-colors whitespace-nowrap"
-          >
-            <Printer className="w-5 h-5" />
-            <span>{isSelphy ? 'Print CP1500' : 'Print'}</span>
-          </button>
+          {previewDataUrl && onPrintNow && (
+            <button
+              type="button"
+              onClick={onPrintNow}
+              className="min-h-[68px] px-7 rounded-xl bg-[#26231E] hover:bg-[#322E27] border border-amber-400/40 text-amber-200 text-lg font-bold flex items-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <Printer className="w-5 h-5" />
+              <span>Print</span>
+            </button>
+          )}
           {previewDataUrl && (
             <a
               href={previewDataUrl}
-              download="click-madi-print.png"
+              download="click-madi-photo.png"
               className="min-h-[68px] px-7 rounded-xl bg-[#1D1A16] hover:bg-[#29241E] border border-[#3A342B] text-[#F5F2EB] text-lg font-bold flex items-center gap-2 transition-colors whitespace-nowrap"
             >
               <Download className="w-5 h-5" />
@@ -1366,7 +1682,7 @@ export function ThanksScreen({
           {previewDataUrl && (
             <img
               src={previewDataUrl}
-              alt="Final Print"
+              alt="Final Studio Photo"
               className="max-h-[380px] max-w-full object-contain rounded-lg shadow-2xl"
             />
           )}

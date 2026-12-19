@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Download, ShieldCheck, Smartphone, Tablet, WifiOff, X } from 'lucide-react';
+import { Download, Monitor, ShieldCheck, Smartphone, Tablet, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../lib/usePWAInstall';
 
 interface PWAInstallButtonProps {
@@ -123,6 +123,52 @@ export function PWAInstallButton({
                   <li>Launch <strong>Click Madi</strong> — it runs in fixed full-screen kiosk mode!</li>
                 </ol>
               </div>
+            </div>
+
+            {/* Windows 10/11 Separate Desktop App */}
+            <div className="rounded-xl bg-[#201D18] border border-emerald-400/35 p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Monitor className="w-4 h-4 text-emerald-300 shrink-0" />
+                  <span className="font-bold text-sm text-[#F5F2EB]">
+                    Windows 10 / 11 Separate Desktop App
+                  </span>
+                </div>
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-400/15 text-emerald-300 border border-emerald-400/30">
+                  1-Click Print
+                </span>
+              </div>
+              <p className="text-xs text-[#C8C0B2] leading-relaxed">
+                Download the clean Windows Kiosk package (<strong>ClickMadi-Windows-App.zip</strong>) for full-screen touch mode, auto-enabled webcam, and 1-click silent printing to your Windows Default Printer.
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <a
+                  href="/api/download/windows-kiosk"
+                  download="ClickMadi-Windows-App.zip"
+                  className="flex-1 min-h-[44px] px-4 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-[#141311] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>Download Windows App (.zip)</span>
+                </a>
+                {isInstallable && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void install();
+                      setShowModal(false);
+                    }}
+                    className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#2B2720] hover:bg-[#38332B] border border-emerald-400/40 text-emerald-200 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Download className="w-4 h-4 shrink-0" />
+                    <span>Install Browser App</span>
+                  </button>
+                )}
+              </div>
+              <ol className="text-[11px] text-[#B8B1A3] list-decimal list-inside space-y-0.5 pt-1">
+                <li>Click <strong>Download Windows App (.zip)</strong> above and right-click → <strong>Extract All</strong>.</li>
+                <li>Plug in your USB/Wi-Fi printer and set it as your <strong>Windows Default Printer</strong> (4×6 or A4).</li>
+                <li>Double-click <strong>Click Madi Kiosk.cmd</strong> — tapping <strong>Save &amp; Print</strong> prints silently in 1 click!</li>
+              </ol>
             </div>
 
             {/* Option 2: Browser Web App / WebAPK */}

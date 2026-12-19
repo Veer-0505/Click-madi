@@ -885,28 +885,75 @@ public class MainActivity extends Activity {
                             String ippUri = "ipp://" + host + ":631/ipp/print";
                             String httpUrl = "http://" + host + ":631/ipp/print";
                             byte[] jpegBytes = ensureJpegBytes(rawBytes);
-                            byte[] ippBody = buildIppPrintJobPayload(ippUri, "ClickMadiPrint", safeCopies, jpegBytes);
 
+                            String[] mediaProfiles = new String[]{"na_index-4x6_4x6in", "jpn_hagaki_100x148mm", ""};
+                            int lastStatusCode = -1;
                             URL url = new URL(httpUrl);
-                            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                            conn.setConnectTimeout(4000);
-                            conn.setReadTimeout(10000);
-                            conn.setRequestMethod("POST");
-                            conn.setDoOutput(true);
-                            conn.setRequestProperty("Content-Type", "application/ipp");
-                            conn.setFixedLengthStreamingMode(ippBody.length);
 
-                            OutputStream os = conn.getOutputStream();
-                            os.write(ippBody);
-                            os.flush();
-                            os.close();
+                            for (int p = 0; p < mediaProfiles.length; p++) {
+                                String media = mediaProfiles[p];
+                                boolean useMinimal = media.isEmpty();
+                                byte[] ippBody = buildIppPrintJobPayload(ippUri, "ClickMadiPrint", useMinimal ? 1 : safeCopies, jpegBytes, media);
 
-                            int code = conn.getResponseCode();
-                            conn.disconnect();
-                            if (code >= 200 && code < 300) {
-                                sentOk = true;
-                            } else {
-                                errMsg = "Printer returned HTTP " + code;
+                                HttpURLConnection conn = openWifiBoundConnection(url);
+                                conn.setConnectTimeout(4500);
+                                conn.setReadTimeout(12000);
+                                conn.setRequestMethod("POST");
+                                conn.setDoOutput(true);
+                                conn.setRequestProperty("Content-Type", "application/ipp");
+                                conn.setFixedLengthStreamingMode(ippBody.length);
+
+                                OutputStream os = conn.getOutputStream();
+                                os.write(ippBody);
+                                os.flush();
+                                os.close();
+
+                                int code = conn.getResponseCode();
+                                InputStream respIn = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                                ByteArrayOutputStream respOut = new ByteArrayOutputStream();
+                                if (respIn != null) {
+                                    byte[] tmp = new byte[512];
+                                    int rn;
+                                    while ((rn = respIn.read(tmp)) >= 0) {
+                                        respOut.write(tmp, 0, rn);
+                                    }
+                                    respIn.close();
+                                }
+                                conn.disconnect();
+
+                                if (code >= 200 && code < 300) {
+                                    byte[] respBytes = respOut.toByteArray();
+                                    if (respBytes.length >= 4) {
+                                        lastStatusCode = ((respBytes[2] & 0xFF) << 8) | (respBytes[3] & 0xFF);
+                                    } else {
+                                        lastStatusCode = 0;
+                                    }
+                                    if (lastStatusCode >= 0 && lastStatusCode <= 0x0002) {
+                                        sentOk = true;
+                                        if (useMinimal && safeCopies > 1) {
+                                            for (int c = 1; c < safeCopies; c++) {
+                                                HttpURLConnection extra = openWifiBoundConnection(url);
+                                                extra.setConnectTimeout(4500);
+                                                extra.setReadTimeout(12000);
+                                                extra.setRequestMethod("POST");
+                                                extra.setDoOutput(true);
+                                                extra.setRequestProperty("Content-Type", "application/ipp");
+                                                extra.setFixedLengthStreamingMode(ippBody.length);
+                                                OutputStream eos = extra.getOutputStream();
+                                                eos.write(ippBody);
+                                                eos.flush();
+                                                eos.close();
+                                                extra.getResponseCode();
+                                                extra.disconnect();
+                                            }
+                                        }
+                                        break;
+                                    } else {
+                                        errMsg = "Printer rejected IPP job (0x" + Integer.toHexString(lastStatusCode) + ")";
+                                    }
+                                } else {
+                                    errMsg = "Printer returned HTTP " + code;
+                                }
                             }
                         } catch (Exception e) {
                             errMsg = e.getMessage() != null ? e.getMessage() : "IPP connection failed";
@@ -1051,7 +1098,27 @@ public class MainActivity extends Activity {
         return buf.array();
     }
 
-    private byte[] buildIppPrintJobPayload(String printerUri, String jobName, int copies, byte[] jpegBytes) throws IOException {
+    private HttpURLConnection openWifiBoundConnection(URL url) throws IOException {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    android.net.Network[] networks = cm.getAllNetworks();
+                    for (android.net.Network net : networks) {
+                        android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                            return (HttpURLConnection) net.openConnection(url);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to default connection
+        }
+        return (HttpURLConnection) url.openConnection();
+    }
+
+    private byte[] buildIppPrintJobPayload(String printerUri, String jobName, int copies, byte[] jpegBytes, String media) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(jpegBytes.length + 512);
         // IPP 2.0, Print-Job (0x0002), Request ID 1, operation-attributes-tag (0x01)
         out.write(new byte[]{0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x01});
@@ -1061,9 +1128,12 @@ public class MainActivity extends Activity {
         out.write(buildIppAttr(0x42, "requesting-user-name", "ClickMadiKiosk"));
         out.write(buildIppAttr(0x42, "job-name", jobName));
         out.write(buildIppAttr(0x49, "document-format", "image/jpeg"));
-        // job-attributes-tag (0x02)
-        out.write(0x02);
-        out.write(buildIppInt(0x21, "copies", copies));
+        if (media != null && !media.isEmpty()) {
+            // job-attributes-tag (0x02)
+            out.write(0x02);
+            out.write(buildIppInt(0x21, "copies", copies));
+            out.write(buildIppAttr(0x44, "media", media));
+        }
         // end-of-attributes-tag (0x03)
         out.write(0x03);
         out.write(jpegBytes);

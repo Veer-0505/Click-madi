@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import QRCode from 'qrcode';
 import { Lock, Maximize2, Volume2, VolumeX } from 'lucide-react';
 import {
@@ -8,14 +9,18 @@ import {
   type KioskSession,
   type PaymentRecord,
   type PhotoEditAdjustments,
+  type PhotoFilterPreset,
   type PhotoStyle,
   type PrintFormat,
+  type PrintLayoutId,
+  type PrintPaperSize,
   type PublicKioskConfig,
   type RemoteCommand,
   type StripQuantity,
+  type StripTheme,
 } from './lib/kioskTypes';
 import { transitionFlow, type FlowState } from './lib/stateMachine';
-import { composePrintDataUrl, generateTestPrintCardDataUrl } from './lib/printComposer';
+import { composePrintDataUrl, printImageDirectly } from './lib/printComposer';
 import { generateBoomerangGifDataUrl } from './lib/gifEncoder';
 import { playSuccessChime, playTapSound } from './lib/sound';
 import { LiveVideoPublisher } from './lib/liveVideoClient';
@@ -34,6 +39,16 @@ import {
 import { OperatorModal } from './components/OperatorModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { RemoteAdminPortal } from './components/RemoteAdminPortal';
+import { testConnection } from './lib/firebase';
+import {
+  cloudSettingsToPatch,
+  ensureCloudBoothInitialized,
+  logActivityToFirestore,
+  logPrintJobToFirestore,
+  logSessionToFirestore,
+  saveCloudBoothSettings,
+  subscribeToCloudBoothSettings,
+} from './lib/cloudSettings';
 
 async function compressPreviewForTelemetry(dataUrl: string): Promise<string | null> {
   return new Promise((resolve) => {
@@ -71,6 +86,8 @@ export default function App() {
   );
 
   useEffect(() => {
+    void testConnection();
+    void ensureCloudBoothInitialized(DEFAULT_KIOSK_SETTINGS);
     const onPopState = () => setRoutePath(window.location.pathname);
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -194,12 +211,13 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
 
   const [activeSession, setActiveSession] = useState<KioskSession | null>(null);
   const [capturedPoses, setCapturedPoses] = useState<string[]>([]);
+  const [captureFilter, setCaptureFilter] = useState<PhotoFilterPreset>('original');
+  const [selectedLayout, setSelectedLayout] = useState<PrintLayoutId>('classic_strips');
+  const [selectedTheme, setSelectedTheme] = useState<StripTheme | null>(null);
   const [photoEdits, setPhotoEdits] = useState<PhotoEditAdjustments>(DEFAULT_PHOTO_EDITS);
   const [composingPreview, setComposingPreview] = useState(false);
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [printImageSrc, setPrintImageSrc] = useState<string | null>(null);
-  const [printCopies, setPrintCopies] = useState<number>(1);
   const [paymentQrDataUrl, setPaymentQrDataUrl] = useState<string>('');
   const [paymentQrImageUrl, setPaymentQrImageUrl] = useState<string | undefined>(undefined);
   const [activePaymentGateway, setActivePaymentGateway] = useState<string | null>(null);
@@ -213,6 +231,16 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   const [galleryQrDataUrl, setGalleryQrDataUrl] = useState<string>('');
   const [galleryUrl, setGalleryUrl] = useState<string>('');
   const [boomerangDataUrl, setBoomerangDataUrl] = useState<string | null>(null);
+  const [printImageSrc, setPrintImageSrc] = useState<string | null>(null);
+  const [printCopies, setPrintCopies] = useState<number>(1);
+  const [printNotice, setPrintNotice] = useState<string | null>(null);
+  const [printPaperSize, setPrintPaperSize] = useState<PrintPaperSize>(() => {
+    try {
+      return localStorage.getItem('clickmadi_paper_size') === 'a4' ? 'a4' : '4x6';
+    } catch {
+      return '4x6';
+    }
+  });
   const boothIdRef = useRef<string>(getOrCreateBoothId());
 
   const [poseIndex, setPoseIndex] = useState<number>(0);
@@ -226,11 +254,56 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   const [kioskClosedByAdmin, setKioskClosedByAdmin] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenBlocked, setFullscreenBlocked] = useState(false);
-  const [isPrintingActive, setIsPrintingActive] = useState(false);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const initializingRef = useRef<boolean>(false);
   const paymentCheckInFlightRef = useRef<boolean>(false);
+  const printCleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const handleChangePaperSize = useCallback((size: PrintPaperSize) => {
+    setPrintPaperSize(size);
+    try {
+      localStorage.setItem('clickmadi_paper_size', size);
+    } catch {
+      // ignore
+    }
+    void logActivityToFirestore(
+      'paper_size_changed',
+      `Printer paper format changed to ${size === 'a4' ? 'A4' : '4×6'}`
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!appAuth.authenticated) return;
+    const unsubscribe = subscribeToCloudBoothSettings((cloud) => {
+      const patch = cloudSettingsToPatch(cloud);
+      setConfig((prev) => ({
+        ...prev,
+        ...patch,
+        prices: {
+          ...prev.prices,
+          ...(patch.prices || {}),
+        },
+      }));
+      setSoundEnabled(cloud.soundEnabled);
+    });
+    return () => unsubscribe();
+  }, [appAuth.authenticated]);
+
+  useEffect(() => {
+    const onAfterPrint = () => {
+      if (printCleanupTimerRef.current) {
+        clearTimeout(printCleanupTimerRef.current);
+        printCleanupTimerRef.current = null;
+      }
+      setPrintImageSrc(null);
+    };
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('afterprint', onAfterPrint);
+      if (printCleanupTimerRef.current) clearTimeout(printCleanupTimerRef.current);
+    };
+  }, []);
 
   const flowRef = useRef(flow);
   const activeSessionRef = useRef(activeSession);
@@ -431,7 +504,7 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     }
   }, [activeSession?.id, flow.format, flow.retakeUsed, flow.screen, quantity, style]);
 
-  const enterKioskScreenLock = useCallback(async () => {
+  const enterKioskScreenLock = useCallback(async (syncNative = false) => {
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
         await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
@@ -459,15 +532,17 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     } catch {
       // ignore if wakeLock unsupported
     }
-    try {
-      const androidKiosk = (
-        window as unknown as {
+    if (syncNative) {
+      try {
+        const winAny = window as unknown as {
           AndroidKiosk?: { setKioskLock?: (locked: boolean) => void };
-        }
-      ).AndroidKiosk;
-      androidKiosk?.setKioskLock?.(true);
-    } catch {
-      // ignore if native bridge unavailable
+          WindowsKiosk?: { setKioskLock?: (locked: boolean) => void };
+        };
+        winAny.AndroidKiosk?.setKioskLock?.(true);
+        winAny.WindowsKiosk?.setKioskLock?.(true);
+      } catch {
+        // ignore if native bridge unavailable
+      }
     }
   }, []);
 
@@ -497,13 +572,16 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
       // ignore
     }
     try {
-      const androidKiosk = (
-        window as unknown as {
-          AndroidKiosk?: { exitKiosk?: () => void };
-        }
-      ).AndroidKiosk;
-      if (typeof androidKiosk?.exitKiosk === 'function') {
-        androidKiosk.exitKiosk();
+      const winAny = window as unknown as {
+        AndroidKiosk?: { exitKiosk?: () => void };
+        WindowsKiosk?: { exitKiosk?: () => void };
+      };
+      if (typeof winAny.AndroidKiosk?.exitKiosk === 'function') {
+        winAny.AndroidKiosk.exitKiosk();
+        return;
+      }
+      if (typeof winAny.WindowsKiosk?.exitKiosk === 'function') {
+        winAny.WindowsKiosk.exitKiosk();
         return;
       }
     } catch {
@@ -522,7 +600,8 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     (Boolean((window.navigator as { standalone?: boolean }).standalone) ||
       Boolean(window.matchMedia?.('(display-mode: fullscreen)').matches) ||
       Boolean(window.matchMedia?.('(display-mode: standalone)').matches) ||
-      Boolean((window as unknown as { AndroidKiosk?: { isNativeApp?: () => boolean } }).AndroidKiosk?.isNativeApp?.()));
+      Boolean((window as unknown as { AndroidKiosk?: { isNativeApp?: () => boolean } }).AndroidKiosk?.isNativeApp?.()) ||
+      Boolean((window as unknown as { WindowsKiosk?: { isNativeApp?: () => boolean } }).WindowsKiosk?.isNativeApp?.()));
   const isEffectiveFullscreen = isFullscreen || isStandaloneApp;
 
   useEffect(() => {
@@ -540,22 +619,6 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
-
-  useEffect(() => {
-    const onBeforePrint = () => setIsPrintingActive(true);
-    const onAfterPrint = () => {
-      setIsPrintingActive(false);
-      if (config.kioskLocked && appAuth.authenticated) {
-        void enterKioskScreenLock();
-      }
-    };
-    window.addEventListener('beforeprint', onBeforePrint);
-    window.addEventListener('afterprint', onAfterPrint);
-    return () => {
-      window.removeEventListener('beforeprint', onBeforePrint);
-      window.removeEventListener('afterprint', onAfterPrint);
-    };
-  }, [appAuth.authenticated, config.kioskLocked, enterKioskScreenLock]);
 
   // Fixed Kiosk Screen Guards: trap browser Back navigation, right-click, tab close, and escape keys while kioskLocked is active
   useEffect(() => {
@@ -649,7 +712,7 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   }, []);
 
   const handleEnterKioskMode = useCallback(async () => {
-    await enterKioskScreenLock();
+    await enterKioskScreenLock(true);
     try {
       const res = await fetch('/api/admin/kiosk-mode', {
         method: 'POST',
@@ -669,91 +732,6 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     setConfig((prev) => ({ ...prev, kioskLocked: true }));
   }, [enterKioskScreenLock]);
 
-  const triggerPrintImage = useCallback(
-    (
-      url: string,
-      copies = 1,
-      formatOverride?: PrintFormat,
-      jobMeta?: { galleryToken?: string; isTest?: boolean }
-    ) => {
-      const safeCopies = Math.max(1, Math.min(6, copies));
-      const targetFormat = formatOverride || flowRef.current.format || 'strips';
-      setPrintCopies(safeCopies);
-      setPrintImageSrc(url);
-
-      const logPrintJob = (mode: string, status: 'sent' | 'failed' = 'sent', error?: string) => {
-        fetch('/api/print-jobs', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'ClickMadi',
-          },
-          body: JSON.stringify({
-            sessionId: jobMeta?.isTest ? undefined : activeSessionRef.current?.id,
-            galleryToken: jobMeta?.galleryToken || (jobMeta?.isTest ? undefined : activeSessionRef.current?.galleryToken),
-            format: targetFormat,
-            copies: safeCopies,
-            mode,
-            status,
-            error,
-            boothId: boothIdRef.current,
-          }),
-        }).catch(() => {});
-      };
-
-      const androidKiosk = (
-        window as unknown as {
-          AndroidKiosk?: {
-            hasPrintSupport?: () => boolean;
-            printImage?: (src: string, jobName: string, copies: number, format: string) => void;
-            printIpp?: (
-              printerIp: string,
-              src: string,
-              copies: number,
-              format: string,
-              fallbackToDialog: boolean
-            ) => void;
-          };
-        }
-      ).AndroidKiosk;
-
-      // 1. Inside Android APK: direct LAN IPP silent print if IP is set (with automatic PrintManager fallback),
-      //    or Android native PrintManager dialog (USB OTG, Wi-Fi, Mopria, Canon Print Service).
-      if (androidKiosk?.printImage || androidKiosk?.printIpp) {
-        const lanIp = (config.selphyPrinterIp || '').trim();
-        if (lanIp && androidKiosk.printIpp) {
-          try {
-            androidKiosk.printIpp(lanIp, url, safeCopies, targetFormat, true);
-            logPrintJob('android_ipp', 'sent');
-            return;
-          } catch (err) {
-            logPrintJob('android_ipp', 'failed', err instanceof Error ? err.message : 'IPP failed');
-            // fall through to PrintManager dialog
-          }
-        }
-        if (androidKiosk.printImage) {
-          try {
-            androidKiosk.printImage(url, `ClickMadi-${targetFormat}`, safeCopies, targetFormat);
-            logPrintJob('android_print_manager', 'sent');
-            return;
-          } catch (err) {
-            logPrintJob('android_print_manager', 'failed', err instanceof Error ? err.message : 'PrintManager failed');
-            // fall through to browser print
-          }
-        }
-      }
-
-      // 2. Desktop / Tablet / iPad Web Browser & PWA: native system print dialog
-      logPrintJob('browser_print', 'sent');
-      setIsPrintingActive(true);
-      setTimeout(() => {
-        window.print();
-        setTimeout(() => setIsPrintingActive(false), 600);
-      }, 180);
-    },
-    [config.selphyPrinterIp]
-  );
-
   const resetAll = useCallback(() => {
     initializingRef.current = false;
     clearStoredFlow();
@@ -768,11 +746,13 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     });
     setActiveSession(null);
     setCapturedPoses([]);
+    setCaptureFilter('original');
+    setSelectedLayout('classic_strips');
+    setSelectedTheme(null);
     setPhotoEdits(DEFAULT_PHOTO_EDITS);
     setComposingPreview(false);
     setPreviewDataUrl(null);
     setPreviewError(null);
-    setPrintCopies(1);
     setPaymentQrDataUrl('');
     setPaymentQrImageUrl(undefined);
     setActivePaymentGateway(null);
@@ -847,6 +827,9 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
                   prev.outOfService === next.outOfService &&
                   prev.remoteWatchCamera === next.remoteWatchCamera &&
                   prev.privateMode === next.privateMode &&
+                  prev.paymentGateway === next.paymentGateway &&
+                  prev.upiVpa === next.upiVpa &&
+                  prev.razorpayConfigured === next.razorpayConfigured &&
                   prev.announcement === next.announcement &&
                   prev.simulatedCamera === next.simulatedCamera &&
                   prev.cameraFacing === next.cameraFacing &&
@@ -1041,14 +1024,34 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
 
     const startMonitor = async () => {
       try {
+        const isWin = /Windows/i.test(navigator.userAgent || '');
+        let savedCamId = '';
+        try {
+          savedCamId = localStorage.getItem('clickmadi_camera_device_id') || '';
+        } catch {
+          // ignore
+        }
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: config.cameraFacing },
-              width: { ideal: 960 },
-              height: { ideal: 720 },
-              frameRate: { ideal: 24, max: 30 },
-            },
+            video: savedCamId
+              ? {
+                  deviceId: { ideal: savedCamId },
+                  width: { ideal: 960 },
+                  height: { ideal: 720 },
+                  frameRate: { ideal: 24, max: 30 },
+                }
+              : isWin
+                ? {
+                    width: { ideal: 960 },
+                    height: { ideal: 720 },
+                    frameRate: { ideal: 24, max: 30 },
+                  }
+                : {
+                    facingMode: { ideal: config.cameraFacing },
+                    width: { ideal: 960 },
+                    height: { ideal: 720 },
+                    frameRate: { ideal: 24, max: 30 },
+                  },
             audio: false,
           });
         } catch (err) {
@@ -1232,23 +1235,6 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
           if (flowRef.current.screen === 'PREVIEW') {
             handlePrintRef.current();
           }
-        } else if (cmd.type === 'REPRINT_SESSION') {
-          const tok =
-            typeof cmd.payload?.galleryToken === 'string' ? cmd.payload.galleryToken : '';
-          const fmt = cmd.payload?.format === 'newspaper' ? 'newspaper' : 'strips';
-          const copies =
-            typeof cmd.payload?.copies === 'number' && cmd.payload.copies > 0
-              ? cmd.payload.copies
-              : 1;
-          if (/^[a-f0-9]+$/i.test(tok)) {
-            triggerPrintImage(`/api/gallery/${tok}/image`, copies, fmt, { galleryToken: tok });
-          }
-        } else if (cmd.type === 'TEST_PRINT') {
-          const cardUrl = generateTestPrintCardDataUrl(
-            config.brandName,
-            config.selphyPrinterIp ? `LAN IPP: ${config.selphyPrinterIp}` : 'System / USB Print'
-          );
-          triggerPrintImage(cardUrl, 1, 'strips', { isTest: true });
         } else if (cmd.type === 'SET_ANNOUNCEMENT') {
           const text = typeof cmd.payload?.announcement === 'string' ? cmd.payload.announcement : '';
           setConfig((prev) => ({ ...prev, announcement: text }));
@@ -1303,12 +1289,9 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   }, [
     appAuth.authenticated,
     checkAuthStatus,
-    config.brandName,
-    config.selphyPrinterIp,
     enterKioskScreenLock,
     exitKioskScreenLock,
     resetAll,
-    triggerPrintImage,
   ]);
 
   // Idle timer (paused while generating a Razorpay session so latency never drops selection)
@@ -1476,6 +1459,12 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         if (!res.ok) return null;
         const session = (await res.json()) as KioskSession;
         setActiveSession(session);
+        void logSessionToFirestore(session);
+        void logActivityToFirestore(
+          'session_created',
+          `New ${format} session created (₹${session.priceInr})`,
+          session.id
+        );
         const url = `${window.location.origin}/g/${session.galleryToken}`;
         setGalleryUrl(url);
 
@@ -1643,6 +1632,17 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         setPaymentError('Network error while confirming sandbox payment');
         return;
       }
+      if (activeSession) {
+        void logSessionToFirestore({
+          ...activeSession,
+          status: 'paid',
+        });
+        void logActivityToFirestore(
+          'payment_confirmed',
+          `Payment confirmed for session ${activeSession.id.slice(0, 8)}`,
+          activeSession.id
+        );
+      }
     }
     setPaymentExpired(false);
     setFlow((prev) => transitionFlow(prev, { type: 'PAYMENT_CONFIRMED' }));
@@ -1713,17 +1713,36 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
   const handleCaptureComplete = useCallback(
     (poses: string[]) => {
       const format = flow.format || 'strips';
-      const initialFilter =
-        format === 'newspaper' ? 'sepia' : style === 'bw' ? 'bw' : 'original';
+      const initialFilter: PhotoFilterPreset =
+        captureFilter !== 'original'
+          ? captureFilter
+          : format === 'newspaper'
+            ? 'sepia'
+            : style === 'bw'
+              ? 'bw'
+              : 'original';
 
       setCapturedPoses(poses);
+      setSelectedLayout(format === 'newspaper' ? 'newspaper_4x6' : 'classic_strips');
+      setSelectedTheme(null);
       setPhotoEdits({ ...DEFAULT_PHOTO_EDITS, filter: initialFilter });
       setPreviewDataUrl(null);
       setPreviewError(null);
       setCameraStatus('idle');
+      if (activeSessionRef.current) {
+        void logSessionToFirestore({
+          ...activeSessionRef.current,
+          status: 'capturing',
+        });
+        void logActivityToFirestore(
+          'poses_captured',
+          `Captured ${poses.length} poses for ${format}`,
+          activeSessionRef.current.id
+        );
+      }
       setFlow((prev) => transitionFlow(prev, { type: 'CAPTURE_COMPLETE' }));
     },
-    [flow.format, style]
+    [captureFilter, flow.format, style]
   );
 
   // Compose & re-compose live preview whenever captured poses or editor adjustments change
@@ -1747,12 +1766,13 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
 
       composePrintDataUrl({
         format,
-        style: format === 'newspaper' ? 'sepia' : style,
+        layout: selectedLayout,
+        style: selectedLayout === 'newspaper_4x6' || format === 'newspaper' ? 'sepia' : style,
         poses: capturedPoses,
         edits: photoEdits,
         brandName: config.brandName,
         brandFooter: config.brandFooter,
-        stripTheme: config.stripTheme,
+        stripTheme: selectedTheme || config.stripTheme,
         newspaperMasthead: config.newspaperMasthead,
         newspaperHeadline: config.newspaperHeadline,
         newspaperSubheadline: config.newspaperSubheadline,
@@ -1763,7 +1783,6 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         .then(async (composed) => {
           if (cancelled) return;
           setPreviewDataUrl(composed);
-          setPrintImageSrc(composed);
           setComposingPreview(false);
           const thumb = await compressPreviewForTelemetry(composed);
           if (!cancelled) {
@@ -1773,7 +1792,7 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         .catch(() => {
           if (cancelled) return;
           setComposingPreview(false);
-          setPreviewError('Could not render print preview. Tap Retake Once or Reset.');
+          setPreviewError('Could not render photo preview. Tap Retake Once or Reset.');
           sendTelemetry(undefined, 'error');
         });
     }, isInitial ? 0 : 120);
@@ -1786,6 +1805,8 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     flow.screen,
     flow.format,
     capturedPoses,
+    selectedLayout,
+    selectedTheme,
     photoEdits,
     style,
     galleryUrl,
@@ -1820,6 +1841,8 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
       }).catch(() => {});
     }
     setCapturedPoses([]);
+    setSelectedLayout(flow.format === 'newspaper' ? 'newspaper_4x6' : 'classic_strips');
+    setSelectedTheme(null);
     setPhotoEdits(DEFAULT_PHOTO_EDITS);
     setComposingPreview(false);
     setPreviewDataUrl(null);
@@ -1865,11 +1888,67 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     });
   }, []);
 
+  const triggerPrintImage = useCallback(
+    (imageSrc: string, copies = 1) => {
+      const safeCopies = Math.max(1, Math.min(6, Math.round(copies) || 1));
+      setPrintNotice(null);
+
+      // Windows browser / touch screen print target synchronous DOM flush
+      flushSync(() => {
+        setPrintCopies(safeCopies);
+        setPrintImageSrc(imageSrc);
+      });
+
+      if (printCleanupTimerRef.current) {
+        clearTimeout(printCleanupTimerRef.current);
+      }
+      printCleanupTimerRef.current = setTimeout(() => {
+        setPrintImageSrc(null);
+      }, 45000);
+
+      if (activeSessionRef.current?.id) {
+        void logPrintJobToFirestore(activeSessionRef.current.id, flowRef.current.format || 'strips', safeCopies);
+      }
+
+      // Pop up the Windows printer selection dialog directly
+      try {
+        printImageDirectly(imageSrc, printPaperSize, safeCopies);
+        setPrintNotice(
+          `Print option opened for ${safeCopies} ${printPaperSize === 'a4' ? 'A4' : '4×6'} sheet${safeCopies > 1 ? 's' : ''}. Select your printer and click Print.`
+        );
+      } catch (err) {
+        console.warn('print error:', err);
+        setPrintNotice('Could not open print dialog. Use Save to download PNG.');
+      }
+    },
+    [printPaperSize]
+  );
+
   const handlePrint = useCallback(async () => {
     playTapSound(soundEnabled);
-    const activePreview = previewDataUrl || printImageSrc || capturedPoses[0];
+    const activePreview = previewDataUrl || capturedPoses[0];
+    const { sheetsCount: plannedSheets } = getSessionPriceAndSheets(
+      flow.format || 'strips',
+      quantity,
+      config.prices,
+      flow.privateMode
+    );
+    const copiesToPrint = flow.format === 'newspaper' ? 1 : Math.max(1, plannedSheets);
+
+    // Synchronously open Windows printer selection dialog on user click
+    if (activePreview && config.autoPrintDialog !== false) {
+      triggerPrintImage(activePreview, copiesToPrint);
+    }
+
     setFlow((prev) => transitionFlow(prev, { type: 'PRINT_SUCCESS' }));
     playSuccessChime(soundEnabled);
+
+    if (activeSession) {
+      void logSessionToFirestore({
+        ...activeSession,
+        status: 'printed',
+      });
+    }
 
     // Immediately show QR code if session already exists so guest doesn't wait
     let finalUrl = galleryUrl;
@@ -1882,19 +1961,6 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     }
 
     if (!activePreview) return;
-
-    const computed = getSessionPriceAndSheets(
-      flow.format || 'strips',
-      quantity,
-      config.prices,
-      flow.privateMode
-    );
-    const copiesToPrint = computed.sheetsCount;
-
-    // Trigger real printing immediately across Android LAN IPP / Android PrintManager / Browser print dialog
-    if (config.autoPrintDialog) {
-      triggerPrintImage(activePreview, copiesToPrint, flow.format || 'strips');
-    }
 
     let sessionToUpload = activeSession;
     if (!sessionToUpload) {
@@ -1981,48 +2047,18 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         // ignore QR generation failure
       }
     }
-
-    const hasNativeIpp = Boolean(
-      (window as unknown as { AndroidKiosk?: { printIpp?: unknown } }).AndroidKiosk?.printIpp
-    );
-    if (
-      !hasNativeIpp &&
-      config.printerProfile === 'canon_selphy_cp1500' &&
-      config.selphyPrinterIp &&
-      config.selphyPrinterIp.trim().length > 0 &&
-      sessionToUpload?.galleryToken
-    ) {
-      try {
-        void fetch('/api/print/selphy', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'ClickMadi',
-          },
-          body: JSON.stringify({
-            galleryToken: sessionToUpload.galleryToken,
-            copies: copiesToPrint,
-          }),
-        });
-      } catch {
-        // ignore
-      }
-    }
   }, [
     activeSession,
     capturedPoses,
     compressBtsDataUrl,
     config.autoPrintDialog,
     config.prices,
-    config.printerProfile,
-    config.selphyPrinterIp,
     createBackendSessionAndPayment,
     flow.format,
     flow.privateMode,
     galleryUrl,
     photoEdits.caption,
     previewDataUrl,
-    printImageSrc,
     quantity,
     soundEnabled,
     style,
@@ -2082,15 +2118,15 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
       case 'FORMAT':
         return 'Step 1 · Choose Format';
       case 'QUANTITY':
-        return 'Step 2 · Quantity';
+        return 'Step 2 · Photo Pack';
       case 'PAYMENT':
         return 'Step 3 · Payment';
       case 'CAPTURE':
         return 'Camera Live';
       case 'PREVIEW':
-        return 'Review Print';
+        return 'Edit & Review';
       case 'PRINTING':
-        return 'Saving Print';
+        return 'Saving Photo';
       case 'THANKS':
         return 'Complete';
       default:
@@ -2147,13 +2183,31 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
     <>
       <div
         onPointerDownCapture={() => {
-          if (config.kioskLocked && document.fullscreenEnabled && !document.fullscreenElement) {
-            void enterKioskScreenLock();
+          const skipLockOnResultScreen =
+            flow.screen === 'PREVIEW' ||
+            flow.screen === 'PRINTING' ||
+            flow.screen === 'THANKS';
+          if (
+            !skipLockOnResultScreen &&
+            config.kioskLocked &&
+            document.fullscreenEnabled &&
+            !document.fullscreenElement
+          ) {
+            void enterKioskScreenLock(false);
           }
         }}
         onClickCapture={() => {
-          if (config.kioskLocked && document.fullscreenEnabled && !document.fullscreenElement) {
-            void enterKioskScreenLock();
+          const skipLockOnResultScreen =
+            flow.screen === 'PREVIEW' ||
+            flow.screen === 'PRINTING' ||
+            flow.screen === 'THANKS';
+          if (
+            !skipLockOnResultScreen &&
+            config.kioskLocked &&
+            document.fullscreenEnabled &&
+            !document.fullscreenElement
+          ) {
+            void enterKioskScreenLock(false);
           }
         }}
         className="no-print fixed inset-0 h-[100dvh] w-screen flex flex-col overflow-hidden z-40 studio-canvas text-[#F5F2EB]"
@@ -2296,6 +2350,16 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
                   soundEnabled={soundEnabled}
                   voicePromptsEnabled={config.voicePromptsEnabled ?? true}
                   photoStyle={flow.format === 'newspaper' ? 'sepia' : style}
+                  selectedFilter={
+                    captureFilter !== 'original'
+                      ? captureFilter
+                      : flow.format === 'newspaper'
+                        ? 'sepia'
+                        : style === 'bw'
+                          ? 'bw'
+                          : 'original'
+                  }
+                  onSelectFilter={setCaptureFilter}
                   studioFillLight={config.studioFillLight}
                   isRetake={flow.retakeUsed}
                   snapTriggerSeq={snapTriggerSeq}
@@ -2334,19 +2398,35 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
                   composing={composingPreview}
                   retakeUsed={flow.retakeUsed}
                   format={flow.format || 'strips'}
-                  sheetsCount={sheetsCount}
+                  sheetsCount={flow.format === 'newspaper' ? 1 : sheetsCount}
+                  autoPrintEnabled={config.autoPrintDialog !== false}
+                  paperSize={printPaperSize}
+                  printNotice={printNotice}
                   edits={photoEdits}
-                  printerProfile={config.printerProfile}
+                  selectedLayout={selectedLayout}
+                  selectedTheme={selectedTheme || config.stripTheme}
+                  onSelectLayout={setSelectedLayout}
+                  onSelectTheme={setSelectedTheme}
                   onChangeEdits={setPhotoEdits}
-                  onPrint={handlePrint}
+                  onChangePaperSize={handleChangePaperSize}
+                  onSaveAndShare={() => void handlePrint()}
                   onRetake={handleRetake}
                 />
               )}
 
               {flow.screen === 'PRINTING' && (
                 <PrintingScreen
-                  sheetsCount={sheetsCount}
-                  printerProfile={config.printerProfile}
+                  autoPrintEnabled={config.autoPrintDialog !== false}
+                  printNotice={printNotice}
+                  onPrintAgain={
+                    previewDataUrl || capturedPoses[0]
+                      ? () =>
+                          void triggerPrintImage(
+                            (previewDataUrl || capturedPoses[0])!,
+                            flow.format === 'newspaper' ? 1 : sheetsCount
+                          )
+                      : undefined
+                  }
                 />
               )}
 
@@ -2354,16 +2434,21 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
                 <ThanksScreen
                   qrDataUrl={galleryQrDataUrl}
                   galleryUrl={galleryUrl}
-                  previewDataUrl={previewDataUrl || printImageSrc || capturedPoses[0] || null}
+                  previewDataUrl={previewDataUrl || capturedPoses[0] || null}
                   btsPhotos={capturedPoses}
                   boomerangDataUrl={boomerangDataUrl}
                   secondsLeft={thanksCountdown}
                   retentionHours={config.galleryRetentionHours}
-                  printerProfile={config.printerProfile}
-                  onPrintNow={() => {
-                    const src = previewDataUrl || printImageSrc || capturedPoses[0];
-                    if (src) triggerPrintImage(src, sheetsCount, flow.format || 'strips');
-                  }}
+                  printNotice={printNotice}
+                  onPrintNow={
+                    previewDataUrl || capturedPoses[0]
+                      ? () =>
+                          void triggerPrintImage(
+                            (previewDataUrl || capturedPoses[0])!,
+                            flow.format === 'newspaper' ? 1 : sheetsCount
+                          )
+                      : undefined
+                  }
                   onDone={resetAll}
                 />
               )}
@@ -2372,35 +2457,6 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
         </main>
       </div>
 
-      {/* Exact Canon SELPHY CP1500 @page sizing (4x6 Postcard for Strips, 5x7/6x8 for Newspaper) */}
-      <style>{`
-        @media print {
-          @page {
-            size: ${
-              flow.format === 'newspaper'
-                ? config.newspaperSize === '6x8'
-                  ? '6in 8in'
-                  : '5in 7in'
-                : '6in 4in'
-            };
-            margin: 0;
-          }
-        }
-      `}</style>
-
-      {(printImageSrc || previewDataUrl) && (
-        <div className="hidden print-only-stack">
-          {Array.from({ length: Math.max(1, printCopies) }).map((_, copyIdx) => (
-            <img
-              key={copyIdx}
-              src={printImageSrc || previewDataUrl || ''}
-              alt={`Canon SELPHY CP1500 Print Sheet ${copyIdx + 1}`}
-              className="print-only-sheet"
-            />
-          ))}
-        </div>
-      )}
-
       {operatorOpen && (
         <OperatorModal
           config={config}
@@ -2408,7 +2464,7 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
           wakeLockActive={wakeLockActive}
           onToggleFullscreen={toggleFullscreen}
           onToggleWakeLock={toggleWakeLock}
-          onPrintImage={triggerPrintImage}
+          onPrintImage={(src) => void triggerPrintImage(src, 1)}
           onOpenRemoteAdmin={() => {
             setOperatorOpen(false);
             onOpenRemoteAdmin();
@@ -2422,6 +2478,26 @@ function KioskApp({ onOpenRemoteAdmin }: { onOpenRemoteAdmin: () => void }) {
           }}
           onClose={() => setOperatorOpen(false)}
         />
+      )}
+
+      {printImageSrc && (
+        <>
+          <style>
+            {`@media print { @page { size: ${
+              printPaperSize === 'a4' ? 'A4 portrait' : '4in 6in'
+            }; margin: ${printPaperSize === 'a4' ? '6mm' : '0'}; } }`}
+          </style>
+          <div className="hidden print-only-stack">
+            {Array.from({ length: printCopies }).map((_, i) => (
+              <img
+                key={i}
+                src={printImageSrc}
+                alt={`Studio Print Sheet ${i + 1}`}
+                className="print-only-sheet"
+              />
+            ))}
+          </div>
+        </>
       )}
 
       {/* Booth Closed Overlay (shown in browser/PWA when Admin clicks Exit Kiosk) */}

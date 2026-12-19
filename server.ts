@@ -4,6 +4,7 @@ import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import dotenv from 'dotenv';
 import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
@@ -736,6 +737,7 @@ function buildAnalyticsReport(tzShiftMs: number): AnalyticsReport {
 function validateLanPrinterHost(rawHost: string): { host: string } | { error: string } {
   const sanitizedHost = rawHost
     .trim()
+    .replace(/^ipps?:\/\//i, '')
     .replace(/^https?:\/\//i, '')
     .split('/')[0]
     .split(':')[0]
@@ -1060,6 +1062,142 @@ async function startServer() {
       res.sendFile(apkPath);
     }
   );
+
+  // Windows 10/11 App Package (.zip) — pure Edge/Chrome desktop app launcher with auto-granted camera permissions
+  app.get(['/api/download/windows-kiosk', '/download/ClickMadi-Windows-App.zip'], (req, res) => {
+    const rawHost = String(req.get('x-forwarded-host') || req.get('host') || 'localhost:3000').trim();
+    const safeHost = /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(rawHost) ? rawHost : 'localhost:3000';
+    const protoHeader = String(req.get('x-forwarded-proto') || '').toLowerCase();
+    const safeProto = req.secure || protoHeader.includes('https') || !safeHost.startsWith('localhost') ? 'https' : 'http';
+    const targetUrl = `${safeProto}://${safeHost}/`;
+    const originUrl = `${safeProto}://${safeHost}`;
+
+    const cmdContent = [
+      '@echo off',
+      'title Click Madi Photo Booth Kiosk',
+      `set "KIOSK_URL=${targetUrl}"`,
+      `set "KIOSK_ORIGIN=${originUrl}"`,
+      'set "PROFILE_DIR=%LOCALAPPDATA%\\ClickMadiKioskApp"',
+      '',
+      'if not exist "%PROFILE_DIR%\\Default" mkdir "%PROFILE_DIR%\\Default" >nul 2>&1',
+      'if not exist "%PROFILE_DIR%\\Default\\Preferences" (',
+      '  > "%PROFILE_DIR%\\Default\\Preferences" echo {"profile":{"default_content_setting_values":{"media_stream_camera":1,"media_stream_mic":1,"notifications":2},"content_settings":{"exceptions":{"media_stream_camera":{"%KIOSK_ORIGIN%,*":{"setting":1}}}}}}',
+      ')',
+      '',
+      'set "COMMON_FLAGS=--start-fullscreen --kiosk-printing --use-fake-ui-for-media-stream --no-first-run --no-default-browser-check --disable-pinch --overscroll-history-navigation=0 --autoplay-policy=no-user-gesture-required"',
+      '',
+      'if exist "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" (',
+      '  start "" "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" --app="%KIOSK_URL%" --user-data-dir="%PROFILE_DIR%" %COMMON_FLAGS%',
+      '  exit /b 0',
+      ')',
+      'if exist "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" (',
+      '  start "" "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" --app="%KIOSK_URL%" --user-data-dir="%PROFILE_DIR%" %COMMON_FLAGS%',
+      '  exit /b 0',
+      ')',
+      'if exist "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" (',
+      '  start "" "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" --app="%KIOSK_URL%" --user-data-dir="%PROFILE_DIR%" %COMMON_FLAGS%',
+      '  exit /b 0',
+      ')',
+      'if exist "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" (',
+      '  start "" "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" --app="%KIOSK_URL%" --user-data-dir="%PROFILE_DIR%" %COMMON_FLAGS%',
+      '  exit /b 0',
+      ')',
+      'if exist "%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe" (',
+      '  start "" "%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe" --app="%KIOSK_URL%" --user-data-dir="%PROFILE_DIR%" %COMMON_FLAGS%',
+      '  exit /b 0',
+      ')',
+      'echo Microsoft Edge or Google Chrome is required to run Click Madi Kiosk.',
+      'pause',
+      '',
+    ].join('\r\n');
+
+    const readmeContent = [
+      'Click Madi Photo Booth Kiosk — Windows 10 / 11',
+      '===========================================',
+      '',
+      '1. Right-click this ZIP -> Extract All... to a folder (or Desktop).',
+      '2. Plug in your USB or Wi-Fi printer and set it as Windows Default Printer',
+      '   (with 4x6 or A4 saved in Printing Preferences).',
+      '3. Double-click "Click Madi Kiosk.cmd" to launch full-screen touch booth mode.',
+      '   (If Windows SmartScreen asks once: click "More info" -> "Run anyway".)',
+      '4. Tapping Save & Print sends the photo straight to your Windows Default Printer',
+      '   in 1 click with zero popups!',
+      '5. Camera Trouble on Windows?',
+      '   Open Windows Settings -> Privacy & security -> Camera and ensure',
+      '   "Camera access" and "Let desktop apps access your camera" are turned ON.',
+      '6. To close the booth anytime: press Alt + F4 (or F11 to toggle fullscreen).',
+      '',
+    ].join('\r\n');
+
+    const files = [
+      { name: 'Click Madi Kiosk.cmd', data: Buffer.from(cmdContent, 'utf8') },
+      { name: 'README.txt', data: Buffer.from(readmeContent, 'utf8') },
+    ];
+
+    const localParts: Buffer[] = [];
+    const cdParts: Buffer[] = [];
+    let offset = 0;
+
+    for (const file of files) {
+      const nameBuf = Buffer.from(file.name, 'utf8');
+      const crc = zlib.crc32(file.data) >>> 0;
+
+      const localHeader = Buffer.alloc(30 + nameBuf.length);
+      localHeader.writeUInt32LE(0x04034b50, 0);
+      localHeader.writeUInt16LE(20, 4);
+      localHeader.writeUInt16LE(0x0800, 6);
+      localHeader.writeUInt16LE(0, 8);
+      localHeader.writeUInt32LE(0, 10);
+      localHeader.writeUInt32LE(crc, 14);
+      localHeader.writeUInt32LE(file.data.length, 18);
+      localHeader.writeUInt32LE(file.data.length, 22);
+      localHeader.writeUInt16LE(nameBuf.length, 26);
+      localHeader.writeUInt16LE(0, 28);
+      nameBuf.copy(localHeader, 30);
+
+      localParts.push(localHeader, file.data);
+
+      const cdHeader = Buffer.alloc(46 + nameBuf.length);
+      cdHeader.writeUInt32LE(0x02014b50, 0);
+      cdHeader.writeUInt16LE(20, 4);
+      cdHeader.writeUInt16LE(20, 6);
+      cdHeader.writeUInt16LE(0x0800, 8);
+      cdHeader.writeUInt16LE(0, 10);
+      cdHeader.writeUInt32LE(0, 12);
+      cdHeader.writeUInt32LE(crc, 16);
+      cdHeader.writeUInt32LE(file.data.length, 20);
+      cdHeader.writeUInt32LE(file.data.length, 24);
+      cdHeader.writeUInt16LE(nameBuf.length, 28);
+      cdHeader.writeUInt16LE(0, 30);
+      cdHeader.writeUInt16LE(0, 32);
+      cdHeader.writeUInt16LE(0, 34);
+      cdHeader.writeUInt16LE(0, 36);
+      cdHeader.writeUInt32LE(0, 38);
+      cdHeader.writeUInt32LE(offset, 42);
+      nameBuf.copy(cdHeader, 46);
+
+      cdParts.push(cdHeader);
+      offset += localHeader.length + file.data.length;
+    }
+
+    const cdBuffer = Buffer.concat(cdParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdBuffer.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    const zipBuffer = Buffer.concat([...localParts, cdBuffer, eocd]);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="ClickMadi-Windows-App.zip"');
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(zipBuffer);
+  });
 
   // Android Trusted Web Activity (TWA / APK) verification endpoint
   app.get('/.well-known/assetlinks.json', (_req, res) => {
@@ -1752,10 +1890,22 @@ async function startServer() {
       res.status(400).json({ error: validationErr });
       return;
     }
+    const prevGateway = store.settings.paymentGateway;
     applySettingsPatch(patch);
+    const nextGateway = store.settings.paymentGateway;
     broadcastSse(kioskSseClients, 'config', publicSettings(store.settings));
     broadcastSse(adminSseClients, 'config_update', publicSettings(store.settings));
-    pushActivity('config_updated', 'Booth configuration updated remotely');
+    if (prevGateway !== nextGateway) {
+      const label =
+        nextGateway === 'razorpay'
+          ? 'Razorpay UPI QR'
+          : nextGateway === 'upi_direct'
+            ? 'Direct UPI VPA'
+            : 'Sandbox Test Mode';
+      pushActivity('config_updated', `Payment method locked to ${label} by Admin`);
+    } else {
+      pushActivity('config_updated', 'Booth configuration updated remotely');
+    }
     res.json(publicSettings(store.settings));
   });
 
@@ -2291,11 +2441,12 @@ async function startServer() {
       typeof req.body?.ip === 'string' && req.body.ip.trim()
         ? req.body.ip.trim()
         : (store.settings.selphyPrinterIp || '').trim();
-    if (!rawIp) {
+    if (store.settings.printerProfile === 'system_default' || !rawIp) {
       res.json({
         status: 'system_print',
         ip: '',
-        message: 'No LAN IP configured — booth uses Android / USB / System Print dialog.',
+        message:
+          'USB Cable (OTG) / Universal Print mode active (no IP needed). Works with NokoPrint USB OTG, Mopria, AirPrint, or System Print.',
         checkedAt: new Date().toISOString(),
       });
       return;
@@ -2411,7 +2562,17 @@ async function startServer() {
       return;
     }
 
-    const patch = (req.body?.settings ?? req.body ?? {}) as Partial<KioskSettings>;
+    const rawPatch = (req.body?.settings ?? req.body ?? {}) as Partial<KioskSettings>;
+    if (
+      rawPatch.paymentGateway !== undefined &&
+      rawPatch.paymentGateway !== store.settings.paymentGateway
+    ) {
+      res.status(403).json({
+        error: 'Payment method is locked. Sign in to the Admin Portal to change it.',
+      });
+      return;
+    }
+    const { paymentGateway: _lockedGw, ...patch } = rawPatch;
     const validationErr = validatePaymentPatch(patch);
     if (validationErr) {
       res.status(400).json({ error: validationErr });
@@ -3282,28 +3443,39 @@ async function startServer() {
     });
   });
 
-  // Canon SELPHY CP1500 IPP direct network print (with automatic browser print fallback)
+  // Direct 1-click Wi-Fi IPP network print (Canon SELPHY, PIXMA, Epson, HP, Brother — 4×6 & A4)
   app.post('/api/print/selphy', requireBoothOrAdminAuth, async (req, res) => {
     const token = typeof req.body?.galleryToken === 'string' ? req.body.galleryToken.trim() : '';
     const copiesRaw = Number(req.body?.copies);
     const copies = Number.isFinite(copiesRaw) ? Math.max(1, Math.min(5, Math.round(copiesRaw))) : 1;
-    const targetIp = (store.settings.selphyPrinterIp || '').trim();
+    const paperSize = req.body?.paperSize === 'a4' ? 'a4' : '4x6';
+    const targetRaw = (store.settings.selphyPrinterIp || '').trim();
 
     const session = token ? store.sessions.find((s) => s.galleryToken === token) : undefined;
     const imgPath = session && session.hasImage ? resolveImagePath(session.galleryToken) : null;
 
-    if (!targetIp) {
+    if (!targetRaw) {
       res.json({
         ok: true,
         mode: 'browser_print',
-        printerModel: 'Canon SELPHY CP1500',
+        printerModel: 'Wi-Fi Print',
         copies,
       });
       return;
     }
 
     // Strict SSRF guard: allow only LAN IPv4 or .local mDNS printer host, block loopback & link-local metadata
-    const sanitizedHost = targetIp.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].trim();
+    const normalized = targetRaw.replace(/^ipps?:\/\//i, '').replace(/^https?:\/\//i, '').trim();
+    const slashIdx = normalized.indexOf('/');
+    const hostPort = slashIdx >= 0 ? normalized.slice(0, slashIdx) : normalized;
+    const rawPath = slashIdx >= 0 ? normalized.slice(slashIdx) : '/ipp/print';
+    const safePath = /^\/[a-zA-Z0-9._\-\/]{1,80}$/.test(rawPath) ? rawPath : '/ipp/print';
+    const [rawHost, rawPort] = hostPort.split(':');
+    const sanitizedHost = (rawHost || '').trim();
+    const parsedPort = Number(rawPort);
+    const port =
+      Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 631;
+
     const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(sanitizedHost);
     const isMdns = /^[a-z0-9-]+\.local$/i.test(sanitizedHost);
     const blockedHost =
@@ -3317,9 +3489,9 @@ async function startServer() {
       res.json({
         ok: true,
         mode: 'browser_print',
-        printerModel: 'Canon SELPHY CP1500',
+        printerModel: 'Wi-Fi IPP',
         copies,
-        note: 'Invalid LAN printer IP — using system Canon SELPHY CP1500 print dialog.',
+        note: 'Invalid LAN printer IP — using system print dialog.',
       });
       return;
     }
@@ -3328,7 +3500,7 @@ async function startServer() {
       res.json({
         ok: true,
         mode: 'browser_print',
-        printerModel: 'Canon SELPHY CP1500',
+        printerModel: 'Wi-Fi IPP',
         copies,
       });
       return;
@@ -3336,7 +3508,8 @@ async function startServer() {
 
     try {
       const imgBuf = fs.readFileSync(imgPath);
-      const ippUri = `ipp://${sanitizedHost}:631/ipp/print`;
+      const ippUri = `ipp://${sanitizedHost}:${port}${safePath}`;
+      const ippHttpUrl = `http://${sanitizedHost}:${port}${safePath}`;
       const buildIppAttr = (tag: number, name: string, value: string): Buffer => {
         const nBuf = Buffer.from(name, 'utf8');
         const vBuf = Buffer.from(value, 'utf8');
@@ -3369,44 +3542,126 @@ async function startServer() {
         return buf;
       };
 
-      const header = Buffer.from([
-        0x02, 0x00, // IPP 2.0
-        0x00, 0x02, // Print-Job
-        0x00, 0x00, 0x00, 0x01, // Request ID
-        0x01, // operation-attributes-tag
-      ]);
-      const ippPayload = Buffer.concat([
-        header,
-        buildIppAttr(0x47, 'attributes-charset', 'utf-8'),
-        buildIppAttr(0x48, 'attributes-natural-language', 'en'),
-        buildIppAttr(0x45, 'printer-uri', ippUri),
-        buildIppAttr(0x42, 'requesting-user-name', store.settings.brandName || 'ClickMadi'),
-        buildIppAttr(0x42, 'job-name', `ClickMadi-${token}`),
-        buildIppAttr(0x49, 'document-format', 'image/png'),
-        Buffer.from([0x02]), // job-attributes-tag
-        buildIppInt(0x21, 'copies', copies),
-        buildIppAttr(0x44, 'media', 'na_index-4x6_4x6in'),
-        Buffer.from([0x03]), // end-of-attributes-tag
-        imgBuf,
-      ]);
+      const isJpeg = imgBuf.length >= 2 && imgBuf[0] === 0xff && imgBuf[1] === 0xd8;
+      const docMime = isJpeg ? 'image/jpeg' : 'image/png';
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3500);
-      const ippRes = await fetch(`http://${sanitizedHost}:631/ipp/print`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/ipp' },
-        body: ippPayload,
-        signal: controller.signal,
-      }).finally(() => clearTimeout(timeout));
+      const profiles: { label: string; jobAttrs: Buffer[] }[] =
+        paperSize === 'a4'
+          ? [
+              {
+                label: 'iso-a4',
+                jobAttrs: [
+                  buildIppInt(0x21, 'copies', copies),
+                  buildIppAttr(0x44, 'media', 'iso_a4_210x297mm'),
+                ],
+              },
+              {
+                label: 'na-letter',
+                jobAttrs: [
+                  buildIppInt(0x21, 'copies', copies),
+                  buildIppAttr(0x44, 'media', 'na_letter_8.5x11in'),
+                ],
+              },
+              {
+                label: 'minimal',
+                jobAttrs: [],
+              },
+            ]
+          : [
+              {
+                label: '4x6-postcard',
+                jobAttrs: [
+                  buildIppInt(0x21, 'copies', copies),
+                  buildIppAttr(0x44, 'media', 'na_index-4x6_4x6in'),
+                ],
+              },
+              {
+                label: 'hagaki-100x148mm',
+                jobAttrs: [
+                  buildIppInt(0x21, 'copies', copies),
+                  buildIppAttr(0x44, 'media', 'jpn_hagaki_100x148mm'),
+                ],
+              },
+              {
+                label: 'minimal',
+                jobAttrs: [],
+              },
+            ];
 
-      if (ippRes.ok) {
-        pushActivity('printer_ipp', `Sent ${copies} sheet(s) to Canon SELPHY CP1500 (${sanitizedHost})`, session?.id);
+      let lastIppStatus = -1;
+      for (const profile of profiles) {
+        const header = Buffer.from([
+          0x02, 0x00, // IPP 2.0
+          0x00, 0x02, // Print-Job
+          0x00, 0x00, 0x00, 0x01, // Request ID
+          0x01, // operation-attributes-tag
+        ]);
+        const jobBlock =
+          profile.jobAttrs.length > 0
+            ? [Buffer.from([0x02]), ...profile.jobAttrs]
+            : [];
+        const ippPayload = Buffer.concat([
+          header,
+          buildIppAttr(0x47, 'attributes-charset', 'utf-8'),
+          buildIppAttr(0x48, 'attributes-natural-language', 'en'),
+          buildIppAttr(0x45, 'printer-uri', ippUri),
+          buildIppAttr(0x42, 'requesting-user-name', store.settings.brandName || 'ClickMadi'),
+          buildIppAttr(0x42, 'job-name', `ClickMadi-${token}`),
+          buildIppAttr(0x49, 'document-format', docMime),
+          ...jobBlock,
+          Buffer.from([0x03]), // end-of-attributes-tag
+          imgBuf,
+        ]);
+
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 4500);
+        const ippRes = await fetch(ippHttpUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/ipp' },
+          body: ippPayload,
+          signal: controller.signal,
+        }).finally(() => clearTimeout(timeout));
+
+        if (!ippRes.ok) continue;
+        const respBuf = Buffer.from(await ippRes.arrayBuffer());
+        // IPP response bytes 2..3 hold the real uint16 status-code (0x0000..0x0002 = success)
+        const ippStatus = respBuf.length >= 4 ? respBuf.readUInt16BE(2) : -1;
+        lastIppStatus = ippStatus;
+        if (ippStatus >= 0 && ippStatus <= 0x0002) {
+          if (profile.label === 'minimal' && copies > 1) {
+            for (let c = 1; c < copies; c++) {
+              await fetch(ippHttpUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/ipp' },
+                body: ippPayload,
+              }).catch(() => {});
+            }
+          }
+          pushActivity(
+            'printer_ipp',
+            `Sent ${copies} ${paperSize.toUpperCase()} sheet(s) via Wi-Fi IPP (${sanitizedHost}:${port}${safePath}, ${profile.label})`,
+            session?.id
+          );
+          res.json({
+            ok: true,
+            mode: 'ipp_direct',
+            printerModel: 'Wi-Fi IPP Printer',
+            copies,
+            paperSize,
+            host: sanitizedHost,
+            profile: profile.label,
+          });
+          return;
+        }
+      }
+
+      if (lastIppStatus >= 0) {
         res.json({
           ok: true,
-          mode: 'ipp_direct',
-          printerModel: 'Canon SELPHY CP1500',
+          mode: 'browser_print',
+          printerModel: 'Wi-Fi IPP Printer',
           copies,
-          host: sanitizedHost,
+          note: `Printer rejected IPP job (status 0x${lastIppStatus.toString(16)}) — falling back to system print.`,
         });
         return;
       }
@@ -3794,8 +4049,74 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+export class ErrorOverlay extends HTMLElement {
+  constructor() { super(); }
+  close() { this.parentNode?.removeChild(this); }
+}
+if (globalThis.customElements && !globalThis.customElements.get("vite-error-overlay")) {
+  globalThis.customElements.define("vite-error-overlay", ErrorOverlay);
+}
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]').forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.parentNode?.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== "." && url[0] !== "/")) return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return \`\${pathname}?\${queryToInject}\${search ? "&" + search.slice(1) : ""}\${hash || ""}\`;
+}
+`);
     });
     app.use(vite.middlewares);
   } else {

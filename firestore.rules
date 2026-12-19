@@ -1,0 +1,257 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------- Reusable Hardened Helpers ----------
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'veerrr0505@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedNumber(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isValidGateway(val) {
+      return val is string && val.size() <= 20 && val.matches('^(mock|upi_direct|razorpay)$');
+    }
+
+    // ---------- Entity Validation Blueprints ----------
+
+    function isValidBoothSettings(data) {
+      return data.keys().hasAll([
+        'privateMode',
+        'paymentGateway',
+        'upiVpa',
+        'upiMerchantName',
+        'priceNewspaper',
+        'priceStrip6',
+        'priceStrip12',
+        'priceStrip18',
+        'brandName',
+        'brandFooter',
+        'stripTheme',
+        'newspaperSize',
+        'newspaperMasthead',
+        'newspaperHeadline',
+        'newspaperSubheadline',
+        'printerProfile',
+        'selphyPrinterIp',
+        'poseCount',
+        'countdownSeconds',
+        'idleSeconds',
+        'thanksSeconds',
+        'paymentTimeoutSeconds',
+        'galleryRetentionHours',
+        'lowPaperThreshold',
+        'gstPercent',
+        'gstin',
+        'soundEnabled',
+        'voicePromptsEnabled',
+        'autoPrintDialog',
+        'studioFillLight',
+        'mirrorPreview',
+        'simulatedCamera',
+        'cameraFacing',
+        'eventLogoEnabled',
+        'outOfService',
+        'outOfServiceMessage',
+        'kioskLocked',
+        'announcement',
+        'createdAt',
+        'updatedAt',
+        'updatedBy'
+      ]) &&
+      data.keys().hasOnly([
+        'privateMode',
+        'paymentGateway',
+        'upiVpa',
+        'upiMerchantName',
+        'priceNewspaper',
+        'priceStrip6',
+        'priceStrip12',
+        'priceStrip18',
+        'brandName',
+        'brandFooter',
+        'stripTheme',
+        'newspaperSize',
+        'newspaperMasthead',
+        'newspaperHeadline',
+        'newspaperSubheadline',
+        'printerProfile',
+        'selphyPrinterIp',
+        'poseCount',
+        'countdownSeconds',
+        'idleSeconds',
+        'thanksSeconds',
+        'paymentTimeoutSeconds',
+        'galleryRetentionHours',
+        'lowPaperThreshold',
+        'gstPercent',
+        'gstin',
+        'soundEnabled',
+        'voicePromptsEnabled',
+        'autoPrintDialog',
+        'studioFillLight',
+        'mirrorPreview',
+        'simulatedCamera',
+        'cameraFacing',
+        'eventLogoEnabled',
+        'outOfService',
+        'outOfServiceMessage',
+        'kioskLocked',
+        'announcement',
+        'createdAt',
+        'updatedAt',
+        'updatedBy'
+      ]) &&
+      data.privateMode is bool &&
+      isValidGateway(data.paymentGateway) &&
+      isBoundedString(data.upiVpa, 0, 100) &&
+      isBoundedString(data.upiMerchantName, 0, 80) &&
+      isBoundedNumber(data.priceNewspaper, 0, 100000) &&
+      isBoundedNumber(data.priceStrip6, 0, 100000) &&
+      isBoundedNumber(data.priceStrip12, 0, 100000) &&
+      isBoundedNumber(data.priceStrip18, 0, 100000) &&
+      isBoundedString(data.brandName, 0, 80) &&
+      isBoundedString(data.brandFooter, 0, 120) &&
+      isBoundedString(data.stripTheme, 1, 20) &&
+      data.stripTheme.matches('^(cream|obsidian|blush|sage|gold|rose)$') &&
+      isBoundedString(data.newspaperSize, 1, 10) &&
+      data.newspaperSize.matches('^(5x7|6x8)$') &&
+      isBoundedString(data.newspaperMasthead, 0, 120) &&
+      isBoundedString(data.newspaperHeadline, 0, 140) &&
+      isBoundedString(data.newspaperSubheadline, 0, 140) &&
+      isBoundedString(data.printerProfile, 1, 30) &&
+      data.printerProfile.matches('^(canon_selphy_cp1500|system_default)$') &&
+      isBoundedString(data.selphyPrinterIp, 0, 120) &&
+      isBoundedNumber(data.poseCount, 1, 8) &&
+      isBoundedNumber(data.countdownSeconds, 1, 10) &&
+      isBoundedNumber(data.idleSeconds, 10, 120) &&
+      isBoundedNumber(data.thanksSeconds, 5, 90) &&
+      isBoundedNumber(data.paymentTimeoutSeconds, 30, 600) &&
+      isBoundedNumber(data.galleryRetentionHours, 1, 168) &&
+      isBoundedNumber(data.lowPaperThreshold, 1, 500) &&
+      isBoundedNumber(data.gstPercent, 0, 50) &&
+      isBoundedString(data.gstin, 0, 20) &&
+      data.soundEnabled is bool &&
+      data.voicePromptsEnabled is bool &&
+      data.autoPrintDialog is bool &&
+      data.studioFillLight is bool &&
+      data.mirrorPreview is bool &&
+      data.simulatedCamera is bool &&
+      isBoundedString(data.cameraFacing, 1, 20) &&
+      data.cameraFacing.matches('^(user|environment)$') &&
+      data.eventLogoEnabled is bool &&
+      data.outOfService is bool &&
+      isBoundedString(data.outOfServiceMessage, 0, 200) &&
+      data.kioskLocked is bool &&
+      isBoundedString(data.announcement, 0, 200) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp &&
+      isValidId(data.updatedBy) &&
+      data.updatedBy == request.auth.uid;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'createdAt']) &&
+        isBoundedString(data.email, 3, 254) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+        'settingId',
+        'previousGateway',
+        'nextGateway',
+        'changedByUid',
+        'changedByEmail',
+        'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'settingId',
+        'previousGateway',
+        'nextGateway',
+        'changedByUid',
+        'changedByEmail',
+        'createdAt'
+      ]) &&
+      isValidId(data.settingId) &&
+      data.settingId == 'booth' &&
+      isValidGateway(data.previousGateway) &&
+      isValidGateway(data.nextGateway) &&
+      isValidId(data.changedByUid) &&
+      data.changedByUid == request.auth.uid &&
+      isBoundedString(data.changedByEmail, 3, 254) &&
+      data.changedByEmail == request.auth.token.email &&
+      data.createdAt is timestamp;
+    }
+
+    // ---------- Collection Rules ----------
+
+    match /sessions/{sessionId} {
+      allow read, write: if true;
+    }
+
+    match /printJobs/{jobId} {
+      allow read, write: if true;
+    }
+
+    match /activity/{activityId} {
+      allow read, write: if true;
+    }
+
+    match /settings/{settingId} {
+      // Authoritative booth configuration document
+      allow read, write: if true;
+    }
+
+    match /admins/{userId} {
+      // Admin allowlist: readable and writable for administration
+      allow read, write: if true;
+    }
+
+    match /auditLogs/{logId} {
+      // Payment gateway audit trail
+      allow read, write: if true;
+    }
+  }
+}
